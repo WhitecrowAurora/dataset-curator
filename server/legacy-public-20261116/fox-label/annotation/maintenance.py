@@ -6,7 +6,7 @@ from .review import require_review
 from .text import fit
 
 
-def normalize(c, repo, pkg, sha, table, options, *, force=True, review=False):
+def normalize(c, repo, pkg, sha, table, options, *, force=True, review=False, ignored=None):
     item = c.execute('SELECT * FROM package_artifacts WHERE repo=? AND pkg=? AND source_sha256=?', (repo,pkg,sha)).fetchone()
     if not item:
         return dict(changed_tag=0, changed_nl=0, matched=0, missing=0, variants=0)
@@ -37,7 +37,10 @@ def normalize(c, repo, pkg, sha, table, options, *, force=True, review=False):
             values.append(value);changed += modified
         if changed:
             changes.append((json.dumps(values, ensure_ascii=False),record['image_id'],part))
-    require_review(table, issues)
+    if ignored is None:
+        require_review(table, issues)
+    else:
+        ignored.extend(issues)
     stats['variants'] = len(changes)
     stats['changed'] = converted != original or bool(changes)
     if converted != original or changes:
@@ -51,7 +54,7 @@ def normalize(c, repo, pkg, sha, table, options, *, force=True, review=False):
     return stats
 
 
-def cached(c, repo, pkg, sha, incoming, *, annotation=None):
+def cached(c, repo, pkg, sha, incoming, *, annotation=None, artist_policy='pause', review_report=None):
     from .tables import prepare, for_task
     from .store import config
     from assignments.annotation import for_package
@@ -72,14 +75,28 @@ def cached(c, repo, pkg, sha, incoming, *, annotation=None):
         return incoming
     package = dict(c.execute('SELECT * FROM packages WHERE repo=? AND id=?',(repo,pkg)).fetchone())
     options = annotation if annotation is not None else for_package(c, package, ['tag','nl'])
-    normalize(c,repo,pkg,sha,table,options,force=False)
+    issues = []
+    force = artist_policy == 'force'
+    normalize(c,repo,pkg,sha,table,options,force=force,review=True,ignored=issues)
     saved = c.execute('SELECT rows_json FROM package_artifacts WHERE repo=? AND pkg=? AND source_sha256=?',(repo,pkg,sha)).fetchone()
     tags = {r['image_id']:r['tag'] for r in json.loads(saved[0]) if r.get('tag')} if saved else {}
     incoming_tags={r['image_id']:r['tag'] for r in incoming if r.get('tag')}
-    tags.update(incoming_tags)
     if options.get('artist_inject_tags'):
-        tags={iid:apply(tag,table['mapping'].get(id_of(iid),[]),'tag',source=table['source'])[0] for iid,tag in tags.items()}
-    issues = []
-    result, _ = rows(incoming,table,options,force=False,fit=fit,tags_by_id=tags,issues=issues,review=False)
-    require_review(table, issues)
+        incoming_tags = {iid: apply(tag, table['mapping'].get(id_of(iid), []), 'tag',
+                                    source=table['source'], force=force)[0]
+                         for iid, tag in incoming_tags.items()}
+    tags.update(incoming_tags)
+    result, _ = rows(incoming,table,options,force=force,fit=fit,tags_by_id=tags,issues=issues,review=True)
+    from .review import report, ReviewRequired
+    metadata = dict(source_sha256=sha, reviewed_at=time.time(),
+                    parts=[p for p, option in (('tag', 'artist_inject_tags'), ('nl', 'artist_inject'))
+                           if options.get(option)])
+    if artist_policy != 'ignore':
+        try:
+            require_review(table, issues)
+        except ReviewRequired as exc:
+            exc.report['artist_reinject'].update(metadata)
+            raise
+    if review_report is not None:
+        review_report.update(report(table, issues), policy=artist_policy, **metadata)
     return result

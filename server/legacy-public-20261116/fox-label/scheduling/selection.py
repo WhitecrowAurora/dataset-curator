@@ -5,11 +5,13 @@ import time
 from . import leases, policies
 
 
-def eligible(dispatch, device, row, held, assignments, target_user=None, queued_device=None):
+def eligible(dispatch, device, row, held, assignments, target_user=None, queued_device=None,
+             *, only_assigned=False):
     """自动派工和手动列表共用能力、指定及占用判定。"""
     if target_user and target_user != device['user_id'] or queued_device and queued_device != device['device_id']:
         return [], False
-    specified = queued_device == device['device_id'] or target_user == device['user_id']
+    package_specified = queued_device == device['device_id'] or target_user == device['user_id']
+    specified = package_specified
     available = []
     for part in dispatch.missing_parts(row):
         if part not in (dispatch._wanted_parts(device) or dispatch.PARTS) or part in held:
@@ -20,8 +22,10 @@ def eligible(dispatch, device, row, held, assignments, target_user=None, queued_
             if target['target_id'] != who:
                 continue
             specified = True
+        if (only_assigned or device.get('queue_only')) and not (package_specified or target):
+            continue
         available.append(part)
-    return (available if not device.get('queue_only') or specified else []), specified
+    return available, specified
 
 
 def pick(c, dispatch, device, p=None, exclude=None, allow_tuning=False):
@@ -31,6 +35,8 @@ def pick(c, dispatch, device, p=None, exclude=None, allow_tuning=False):
     for key, parts in blocked(c).items():
         busy.setdefault(key, set()).update(parts)
     ws = dispatch.workspace_of(c, device)
+    from .workspace_dispatch import restricted_repos
+    assigned_repos = restricted_repos(c)
     order = policies.repo_order(c, device, ws)
     allowed = set(order)
     own_packages = {(r['repo'],r['pkg']) for r in c.execute(
@@ -44,9 +50,15 @@ def pick(c, dispatch, device, p=None, exclude=None, allow_tuning=False):
     from managed.store import current
     session = current(c, device['device_id'])
     configuration = json.loads(session['config']) if session else {}
+    from nl_language.allocation import required_policy, supports_models
+    from nl_language.store import policy as language_policy
+    requires_models = {repo for repo in allowed if required_policy(language_policy(c, repo))}
+    capable = supports_models(session)
     from managed.parallel import permissions
     allowed_tuning=permissions(json.loads(session['capabilities'])) if allow_tuning and session and not session['released'] else {}
     from assignments.preassignment import mismatch
+    from .repository_settings import configurations
+    repository_configs = configurations(c)
     rows = c.execute("SELECT p.*,t.user_id target_user,q.device_id queued_device,q.actor queued_actor"
                      " FROM packages p JOIN repos r ON r.repo=p.repo"
                      " LEFT JOIN package_targets t ON t.repo=p.repo AND t.pkg=p.id"
@@ -60,11 +72,13 @@ def pick(c, dispatch, device, p=None, exclude=None, allow_tuning=False):
             continue
         mine, specified = eligible(dispatch, device, row, busy.get(key, ()),
                                    {part: assignments.get((*key, part)) for part in dispatch.PARTS},
-                                   row['target_user'], row['queued_device'])
+                                   row['target_user'], row['queued_device'], only_assigned=row['repo'] in assigned_repos)
+        if row['repo'] in requires_models and (not capable or not row.get('sha256')):
+            mine = [part for part in mine if part != 'nl']
         if not mine:
             continue
-        mine = [part for part in mine if not assignments.get((*key, part))
-                or not mismatch(assignments[(*key, part)], configuration, part,allowed_tuning)]
+        mine = [part for part in mine if not mismatch(assignments.get((*key, part), {}),
+                configuration, part, allowed_tuning, repository_configs.get(row['repo']))]
         if not mine:
             continue
         if plan_scope is not None:
@@ -78,7 +92,8 @@ def pick(c, dispatch, device, p=None, exclude=None, allow_tuning=False):
         return None
     cutoff = time.time() - (p or {}).get("fail_cooldown", 3600)
     cooled = {(r["repo"], r["pkg"]) for r in c.execute(
-        "SELECT repo,pkg FROM leases WHERE device_id=? AND status='failed' AND issued_at>?",
+        "SELECT repo,pkg FROM leases WHERE device_id=? AND status='failed'"
+        " AND COALESCE(last_progress_at,issued_at)>?",
         (device["device_id"], cutoff))}
     candidates = [r for r in candidates if (r["repo"], r["id"]) not in cooled]
     if not candidates:
@@ -104,10 +119,21 @@ def valid_prelock(c, dispatch, device, lease, allow_tuning=False):
     from managed.store import current
     from assignments.preassignment import mismatch
     session = current(c, device['device_id'])
+    if 'nl' in leases.parts(lease):
+        from nl_language.allocation import lease_plan, required_policy, supports_models
+        from nl_language.store import policy as language_policy
+        plan = lease_plan(c, lease['lease_id'])
+        if plan and plan['version'] == 2:
+            if not supports_models(session):
+                return False
+        elif required_policy(language_policy(c, lease['repo'])):
+            return False
     configuration = json.loads(session['config']) if session else {}
     from managed.parallel import permissions
     tuning=permissions(json.loads(session['capabilities'])) if allow_tuning and session and not session['released'] else {}
-    if any(part in assignments and mismatch(assignments[part], configuration, part,tuning) for part in leases.parts(lease)):
+    from .repository_settings import configurations
+    expected = configurations(c).get(lease['repo'])
+    if any(mismatch(assignments.get(part, {}), configuration, part, tuning, expected) for part in leases.parts(lease)):
         return False
     target = c.execute('SELECT user_id FROM package_targets WHERE repo=? AND pkg=?', (lease['repo'], lease['pkg'])).fetchone()
     queue = c.execute('SELECT device_id FROM package_queue WHERE repo=? AND pkg=?', (lease['repo'], lease['pkg'])).fetchone()

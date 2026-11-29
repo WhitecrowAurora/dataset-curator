@@ -474,7 +474,7 @@ class MultiShardSink:
         self._sink_for(key).add(image_id, tag, nl)
 
     def add_excluded(self, image_id: str, kind: str, reason: str = "",
-                     shard: str = "") -> None:
+                     shard: str = "", *, parts=None) -> None:
         """把一条剔除/跳过记录写进**这个包自己的**文件。
 
         走 MultiShardSink 而不是回退到单文件 sink：合并时按分片对账，剔除行
@@ -486,7 +486,10 @@ class MultiShardSink:
             if prev is not None:
                 prev.flush()
             self._current = key
-        self._sink_for(key).append_row(excluded_row(image_id, kind, reason))
+        row = excluded_row(image_id, kind, reason)
+        if parts is not None:
+            row[EXCLUDED_KEY]["parts"] = list(parts)
+        self._sink_for(key).append_row(row)
 
     def flush(self) -> None:
         for sink in self._by_shard.values():
@@ -595,7 +598,7 @@ def _row_done(row: object, require: str | None = None) -> bool:
         # 剔除行是"这张已经下过结论了"，续跑不该再捞它出来重打——那正是
         # excused.jsonl 的语义。不认它的话，每次重开任务都会把这些脏图
         # 再跑一遍、再失败一遍。
-        return True
+        return require is None or require in row[EXCLUDED_KEY].get("parts", ("tag", "nl"))
     if require in ("tag", "nl"):
         outcome = (row.get("outcomes") or {}).get(require, {})
         if outcome.get("status") == "excluded" and str(outcome.get("reason") or "").strip():

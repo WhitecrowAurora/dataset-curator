@@ -19,6 +19,8 @@ def request(center, action, body):
         response=httpx.post(identity["server"].rstrip("/")+"/api/v1/"+action,
                             json={**body,**headers},timeout=httpx.Timeout(20,connect=10),follow_redirects=False,
                             **httpx_options(identity['server'], center.config()))
+        if action == "leaderboard" and response.status_code == 404:
+            raise ValueError("当前调度中心版本尚未支持仓库打标统计")
         try:
             data=response.json()
         except ValueError as exc:
@@ -55,6 +57,9 @@ def router(center):
         data['allow_manual_claim'] = False
         data['queue_only'] = False
         return data
+    @routes.get("/leaderboard")
+    def leaderboard():
+        return request(center, "leaderboard", {})
     @routes.post("/reserve")
     def reserve(body:dict):
         if center.leases.running:

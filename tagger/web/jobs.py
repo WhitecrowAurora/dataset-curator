@@ -36,6 +36,7 @@ import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass, field, replace
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -44,13 +45,14 @@ from ..artist import ArtistRule
 from ..cpu_tagger import (TAG_BATCH_MAX, TaggerUnavailable,
                           build_tag_backend_lanes, build_tag_backends,
                           resolve_devices)
-from ..guard import ResourceGuard
+from ..guard import GUARD_KNOBS, ResourceGuard, normalize_guard_policy, resolve_guard_policy
 from ..local_tag import TagItem, TagStats, read_artifact, tag_items
 from ..nl_api import default_base as api_default_base
 from ..nl_api import normalize_provider
 from ..nl_api import resolve_hf_token
 from ..pack import PackOptions
 from ..schema import tag_names
+from ..storage.jsonl_pages import PAGES as JSONL_PAGES
 from ..pipeline import (MemberReader, PackReport, PackSpaceError, Plan,
                         estimate_job_bytes, existing_ancestor, free_bytes,
                         pack_items, plan_inputs, plan_stats, space_error)
@@ -174,57 +176,6 @@ def vlm_backend_for(output_mode: str, backend: str) -> str:
 
 # ---- 硬件保护的可调阈值 ----------------------------------------------------
 
-# 白名单 = 允许表单覆盖的那几项，键名与 guard.GuardPolicy 的字段同名。
-# 磁盘两项**不在**这里：它们默认归「盘位预算」管，再开一条侧门只会让
-# "明明关了还在拦"变成一个查不出来的幽灵。
-# 闭环参数（kp/ki/死区/最低占空比/最长休眠）本来是给团队内部调参用的，
-# 现在也放上页面——团队自己的机器，改坏了改回来就行，藏起来反而要翻配置文件。
-GUARD_KNOBS: dict[str, tuple[float, float]] = {
-    # 占空比：1.0 = 全速，0.7 = 每忙 7 份睡 3 份
-    "duty_cycle": (0.05, 1.0),
-    # 温度闭环目标：0 = 不闭环，只靠下面几条硬线
-    "target_temp_c": (0.0, 95.0),
-    # PID 闭环的细调：kp 决定压得多快，ki 负责消掉稳态误差。
-    # 两者都为 0 时闭环退化成"只在超出死区时按最低占空比跑"。
-    "kp": (0.0, 1.0),
-    "ki": (0.0, 0.5),
-    # 死区：目标温度上下这么多度内不调整，避免占空比来回跳
-    "temp_deadband_c": (0.5, 10.0),
-    # 闭环最多把占空比压到哪；压到 0 等于停跑，留一条底线
-    "min_duty": (0.02, 1.0),
-    # 单次让步最长睡多久；太大时温度反应会过冲
-    "max_sleep_s": (1.0, 120.0),
-    "temp_warn_c": (30.0, 100.0),
-    "temp_cutoff_c": (40.0, 110.0),
-    "temp_resume_c": (30.0, 105.0),
-    # 连续跑多久强制休息；0 = 不限
-    "continuous_minutes": (0.0, 1440.0),
-    "rest_minutes": (0.0, 240.0),
-}
-
-
-def normalize_guard_policy(raw: dict[str, float] | None) -> dict[str, float]:
-    """表单里的阈值覆盖 → 干净字典。白名单外的丢掉，区间外的夹回来。
-
-    夹而不是报错：滑条/数字框的正常输入本来就在区间里，夹一下顺手吸收
-    "多打一个 0"这类手误。但**逻辑**关系不合法必须抛——恢复温度不低于熔断
-    温度时，跑起来的表现是"一熔断就再也恢复不了"，在页面上长得和卡死一样。
-    """
-    out: dict[str, float] = {}
-    for key, value in (raw or {}).items():
-        name = str(key)
-        if name not in GUARD_KNOBS:
-            continue
-        try:
-            num = float(value)
-        except (TypeError, ValueError):
-            raise ValueError(f"硬件保护参数 {name} 不是数字：{value!r}") from None
-        if num != num or num in (float("inf"), float("-inf")):   # NaN / ±Inf
-            raise ValueError(f"硬件保护参数 {name} 不是有限数：{value!r}")
-        low, high = GUARD_KNOBS[name]
-        out[name] = min(max(num, low), high)
-    return out
-
 
 def guard_policy_for(spec: "JobSpec"):
     """配置里的 limits 段 + 表单覆盖 → 实际生效的 GuardPolicy。
@@ -233,16 +184,9 @@ def guard_policy_for(spec: "JobSpec"):
     成"本次不启用保护"——两种情况都不该让一张本该打完的批次卡在 400 上。
     """
     from ..config import DEFAULT_TIERS, load_ops, load_tier_table
-    from ..guard import GuardPolicy
 
     base = load_ops(load_tier_table(DEFAULT_TIERS)).guard_policy()
-    overrides = normalize_guard_policy(spec.guard_policy)
-    policy = replace(base, **overrides) if overrides else base
-    if policy.temp_resume_c >= policy.temp_cutoff_c:
-        raise ValueError(
-            f"硬件保护：恢复温度（{policy.temp_resume_c:.0f}°C）必须低于熔断温度"
-            f"（{policy.temp_cutoff_c:.0f}°C），否则一熔断就再也恢复不了")
-    return policy
+    return resolve_guard_policy(spec.guard_policy, base=base)
 
 
 def describe_guard(policy) -> str:
@@ -446,6 +390,7 @@ class JobSpec:
     # 画师名写进 TAG 串开头。与上一项分开：NL 与 TAG 是两条训练输入，
     # 有人只要其一，绑成一个开关就表达不了。
     artist_inject_tags: bool = True
+    artist_force: bool = False
     # 画师对照表。空 = 跟配置（tiers.yaml 的 artist.table）走。
     # 三种写法：单个 parquet / 分片目录 / hf://datasets/<repo>/<文件或目录>。
     # 做成任务级开关而不是只认配置：同一台机器上经常要对着不同批次用不同的表
@@ -699,6 +644,8 @@ class JobSpec:
         # 两个开关相同时产物与旧版本一致，沿用断点，避免重复封包。
         if self.artist and self.artist_inject != self.artist_inject_tags:
             naming["artist_inject_tags"] = bool(self.artist_inject_tags)
+        if self.artist and self.artist_force and (self.artist_inject or self.artist_inject_tags):
+            naming["artist_force"] = True
         return naming
 
     def artist_rule(self, *, prefix: str = "@", aliases_path: str | None = None,
@@ -717,6 +664,7 @@ class JobSpec:
             enabled=bool(self.artist),
             depth=max(0, int(self.artist_depth or 0)),
             prefix=prefix,
+            force_inject=bool(self.artist and self.artist_force),
             inject_caption=(bool(self.artist_inject) if inject_caption is None
                             else bool(inject_caption)),
             inject_tags=(bool(self.artist_inject_tags) if inject_tags is None
@@ -749,49 +697,12 @@ def _count_lines(path: Path) -> int:
     return n
 
 
-def _id_set(path: Path) -> set[str]:
-    """从一本 jsonl 账里取 image_id 集合（坏行跳过，账不存在就是空）。"""
-    out: set[str] = set()
-    try:
-        with path.open("r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                try:
-                    obj = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(obj, dict):
-                    iid = str(obj.get("image_id") or "").strip()
-                    if iid:
-                        out.add(iid)
-    except OSError:
-        pass
-    return out
-
-
-def _excluded_ids(out_dir: Path, max_failures: int = 0) -> set[str]:
-    """已确认不会有打标产物的图，封包时从"应产出"里排除。
-
-    三本账各管一类，都不是"漏做了"：
-      skipped.jsonl —— 输入无效（< min_image_bytes 的纯色图），入口就跳过
-      excused.jsonl —— 重试后仍失败、已从分母剔除的坏样本
-      failures.jsonl（累计到上限的那部分）—— 重试后依然失败的 id，按条件跳过
-
-    ★不能拿 failures.jsonl 整个当排除依据：那本是追加账，重试成功的图也在
-      里面，按它排除会把真正打好的产物漏出训练包。所以只取**累计到
-      max_failures** 的那部分，而且判据用与打标侧完全相同的
-      `load_failure_counts` + 阈值——两边口径一分叉，就会出现"打标跳过了、
-      封包又说缺产物"的二次误报。
-      max_failures 为 0 = 这次不按失败次数跳过任何图（「继续补做」会把上限
-      设成 0），那就一个都不排除。
-    """
-    ids = (_id_set(Path(out_dir) / "skipped.jsonl")
-           | _id_set(Path(out_dir) / "excused.jsonl"))
-    if max_failures > 0:
-        from ..client import load_failure_counts
-
-        counts = load_failure_counts(Path(out_dir) / "failures.jsonl")
-        ids |= {i for i, n in counts.items() if n >= max_failures}
-    return ids
+def _excluded_ids(out_dir: Path, part: str = "tag") -> set[tuple[str, str]]:
+    """Use only explicit, scoped exclusions for missing pack artifacts."""
+    from ..inference.failure_ledger import entries
+    return {(shard, iid) for name in ("skipped.jsonl", "excused.jsonl")
+            for (shard, iid, side), row in entries(out_dir / name)
+            if side == part and str(row.get("error") or "").strip()}
 
 
 def _append_fine_row(job_id: str, row: list[int]) -> None:
@@ -1085,6 +996,7 @@ class Job:
             "phase": self.phase,
             "error": self.error,
             "spec": _redacted_spec(self.spec),
+            "live_duty": self.guard.duty_state() if self.guard else None,
             "out_dir": str(self.out_dir),
             "counts": {
                 "total": total,
@@ -1226,13 +1138,13 @@ class Job:
         return {"image_id": image_id, "tag": pick(raw.get("tag")),
                 "nl": pick(raw.get("nl")), "ts": raw.get("ts")}
 
-    def _iter_artifact_rows(self):
+    def _iter_artifact_rows(self, files=None):
         """按产物顺序产出 {image_id, tag, nl, ts}。
 
         同时存在多种形态时只认优先级最高的那种：同一批图在两份产物里各有一行，
         混着读会让结果页出现重复卡片。
         """
-        jsonls, parquets, jsons = self._artifact_files()
+        jsonls, parquets, jsons = self._artifact_files() if files is None else files
         if jsonls:
             for path in jsonls:
                 try:
@@ -1259,14 +1171,15 @@ class Job:
                 return
             for path in parquets:
                 try:
-                    table = pq.read_table(
-                        str(path), columns=["image_id", "tag", "nl", "ts"])
+                    # 先完整解码，保留坏分片整体跳过的语义；只把当前小批转为 Python 对象。
+                    table = pq.read_table(str(path), columns=["image_id", "tag", "nl", "ts"])
                 except Exception:      # noqa: BLE001 - 半截/坏 footer 跳过这一片
                     continue
-                for raw in table.to_pylist():
-                    row = self._parse_artifact_row(raw)
-                    if row is not None:
-                        yield row
+                for batch in table.to_batches(max_chunksize=128):
+                    for raw in batch.to_pylist():
+                        row = self._parse_artifact_row(raw)
+                        if row is not None:
+                            yield row
             return
         for path in jsons:
             stem = self._json_stem(path)
@@ -1425,13 +1338,13 @@ class Job:
             # 失败不在产物里，走失败账（见 _failure_results 的说明）。
             return self._failure_results(offset=offset, limit=limit, query=q)
         if not q:
-            items: list[dict] = []
-            for idx, row in enumerate(self._iter_artifact_rows()):
-                if idx < offset:
-                    continue
-                if len(items) >= limit:
-                    break
-                items.append(self._artifact_item(row))
+            files = self._artifact_files()
+            if files[0]:
+                rows = JSONL_PAGES.page(files[0], self._parse_artifact_row, offset, limit)
+            else:
+                start = max(0, offset)
+                rows = islice(self._iter_artifact_rows(files), start, start + max(0, limit))
+            items = [self._artifact_item(row) for row in rows]
             return {"total": self._artifact_total(), "offset": offset,
                     "limit": limit, "items": items,
                     "failed_total": self._failure_total()}
@@ -1450,13 +1363,12 @@ class Job:
 
     def results(self, *, offset: int = 0, limit: int = 40, query: str = "",
                 only_failed: bool = False) -> dict:
-        """从产物文件现读，不缓存。
+        """从产物文件现读，只缓存随文件变更失效的位置索引。
 
-        为什么不缓存：产物是唯一真相（用户可能在别的终端手删/手改），
-        缓存一份只会让页面与磁盘打架。接口有分页，一次最多几十个文件。
+        产物是唯一真相（用户可能在别的终端手删/手改），
+        因此不缓存产物正文；JSONL 仅记稀疏位置，翻页仍读取磁盘上的原文。
 
-        无筛选时先切页再读文件：整目录 30 万张，每页只该付 40 次读盘，
-        以前是把所有产物读完才分页，翻一页扫全库。
+        本地任务先切 items 再读逐图文件；无 plan 的任务按产物格式读取页面。
         """
         # items 为空 = 这台任务没有 plan：VLM 引擎本来就没有 plan，历史任务
         # （按快照重建出来的 Job）也没有。这两种都只能从产物读（见上面那组
@@ -1980,16 +1892,16 @@ class JobManager:
 
         fails = load_failed_ids(out_dir / "failures.jsonl")
         excused = load_excused_ids(out_dir / "excused.jsonl")
-        todo = set(fails) - excused
+        todo = fails
         if not todo:
             raise ValueError(
                 f"没有需要重试的失败项（{out_dir}/failures.jsonl）"
                 + (f"；另有 {len(excused)} 张已剔除的坏样本不会再试" if excused else ""))
         job = self.create(replace(spec, out_dir=str(out_dir),
-                                  force=False, max_failures=0,
+                                  force=False,
                                   retry_failed=True))
         job.push("log", message=(f"只重试失败项：{len(todo)} 张"
-                                 f"（仍失败则从分母剔除，明细进 excused.jsonl）"))
+                                 f"（达到有效失败上限才记入 excused.jsonl）"))
         self._save_resume(job, "retry-failed")
         self._clear_resume(job_id)
         self.start(job)
@@ -2139,6 +2051,7 @@ class JobManager:
                     f"包级并行不适用（{len(devices)} 张卡 / {len(groups)} 个包），"
                     f"本次按批内切分跑"))
 
+            force_artist_rule = _artist_context(spec)[0] if spec.artist and spec.artist_force else None
             if use_pack:
                 lanes = min(len(devices), len(groups))
                 splits = pack_parallel.split_by_weight(
@@ -2170,6 +2083,7 @@ class JobManager:
                                 job, kind, item, extra),
                             should_stop=job.stop_flag.is_set, stats=parts[i],
                             read_bytes=job.reader.read, guard=guard,
+                            artist_rule=force_artist_rule,
                         )
 
                 try:
@@ -2200,6 +2114,7 @@ class JobManager:
                     on_progress=lambda kind, item, extra, st: self._on_item(job, kind, item, extra),
                     should_stop=job.stop_flag.is_set, stats=job.stats,
                     read_bytes=job.reader.read, guard=guard,
+                    artist_rule=force_artist_rule,
                 )
 
             if spec.hair_review:
@@ -2632,8 +2547,7 @@ class JobManager:
                               paused=job.pause_flag.is_set,
                               on_log=lambda message: job.push("log", message=message),
                               guard=guard,
-                              # 「重试失败」那一趟：只做 failures.jsonl 里的 id，
-                              # 仍失败则剔除出分母（轮数取配置 retry_failed_rounds）。
+                              # 手动重试轮数与累计有效失败上限分别生效。
                               only_failed=bool(spec.retry_failed),
                               retry_budget=(ops.output_spec().retry_failed_rounds
                                             if spec.retry_failed else 0))
@@ -2728,13 +2642,9 @@ class JobManager:
             if job.status == "running":
                 job.status = "done"
             stats = job.client_stats
-            if stats is not None and stats.blacklisted:
-                # 有条件完成：有图没出产物，但那是"重试后依然失败、按条件跳过"
-                # 的结论，不是这次跑挂了。状态仍是 done，把构成说清楚即可——
-                # 标成 failed 会让"一张都不用重做"的续做批次永远红着。
+            if stats is not None and stats.excused:
                 job.push("log", message=(
-                    f"有条件完成：{stats.blacklisted} 张重试后依然失败、按条件跳过"
-                    f"（本次不再尝试，明细见 failures.jsonl）；其余产物完整"))
+                    f"本轮有 {stats.excused} 张达到单图输出失败上限，明细见 excused.jsonl"))
         else:
             job.status = "failed"
             job.error = "打标未完整跑完（详见日志与失败统计）；已写盘的部分可续做"
@@ -2753,11 +2663,11 @@ class JobManager:
         # 几张坏图就卡住整批——正是「重试失败」这条线要解决的问题。
         # 从磁盘读而不靠打标阶段的事件：两个引擎各自有 hook，跨重启后事件
         # 也没了，账本才是唯一一直存在的东西。
-        excluded = _excluded_ids(job.out_dir, int(spec.max_failures or 0))
+        excluded = _excluded_ids(job.out_dir, "nl" if spec.output_mode == "nl" else "tag")
         if excluded:
             job.push("log", message=(
                 f"封包排除 {len(excluded)} 张已确认无产物的图"
-                f"（输入无效 / 重试后剔除 / 重试后依然失败）"))
+                f"（输入无效 / 重试后剔除）"))
         try:
             report = pack_items(
                 job.items, job.out_dir, options,
@@ -2768,6 +2678,7 @@ class JobManager:
                 artist_prefix=_artist_context(spec)[0].prefix,
                 inject_artist=bool(spec.artist and spec.artist_inject),
                 inject_artist_tags=bool(spec.artist and spec.artist_inject_tags),
+                force_artist=bool(spec.artist and spec.artist_force),
                 naming=spec.naming_fingerprint(),
                 on_sample=lambda item: self._on_pack_sample(job, item),
                 on_skip=lambda item, why: self._on_pack_skip(job, item, why),
@@ -2954,6 +2865,7 @@ def _apply_artist_overrides(ops: Any, spec: JobSpec) -> Any:
     artist_cfg["inject_caption"] = bool(spec.artist and spec.artist_inject)
     # NL 与 TAG 是两个开关、两条训练输入，只搬其中一个等于另一个永远是默认值。
     artist_cfg["inject_tags"] = bool(spec.artist and spec.artist_inject_tags)
+    artist_cfg["force_inject"] = bool(spec.artist and spec.artist_force)
     # 空串（= 用户清空了表单）才回落到配置里那份，不是无条件覆盖。
     table = (spec.artist_table or "").strip()
     if table:

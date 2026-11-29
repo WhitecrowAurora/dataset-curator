@@ -26,7 +26,7 @@ import shutil
 import subprocess
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from .runtime.disk_space import shortage
 
@@ -101,6 +101,52 @@ class GuardPolicy:
         allowed = {f for f in cls.__slots__}
         kwargs = {k: v for k, v in (d or {}).items() if k in allowed}
         return cls(**kwargs)
+
+
+GUARD_KNOBS: dict[str, tuple[float, float]] = {
+    "duty_cycle": (0.05, 1.0),
+    "target_temp_c": (0.0, 95.0),
+    "kp": (0.0, 1.0),
+    "ki": (0.0, 0.5),
+    "temp_deadband_c": (0.5, 10.0),
+    "min_duty": (0.02, 1.0),
+    "max_sleep_s": (1.0, 120.0),
+    "temp_warn_c": (30.0, 100.0),
+    "temp_cutoff_c": (40.0, 110.0),
+    "temp_resume_c": (30.0, 105.0),
+    "continuous_minutes": (0.0, 1440.0),
+    "rest_minutes": (0.0, 240.0),
+}
+
+
+def normalize_guard_policy(raw: dict[str, float] | None) -> dict[str, float]:
+    """将表单阈值覆盖收敛为白名单内、闭区间里的干净数值字典。"""
+    out: dict[str, float] = {}
+    for key, value in (raw or {}).items():
+        name = str(key)
+        if name not in GUARD_KNOBS:
+            continue
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"硬件保护参数 {name} 不是数字：{value!r}") from None
+        if num != num or num in (float("inf"), float("-inf")):
+            raise ValueError(f"硬件保护参数 {name} 不是有限数：{value!r}")
+        low, high = GUARD_KNOBS[name]
+        out[name] = min(max(num, low), high)
+    return out
+
+
+def resolve_guard_policy(raw: dict[str, float] | None, *, base: GuardPolicy | None = None) -> GuardPolicy:
+    """将基础配置与覆盖阈值合并为生效的 GuardPolicy，并确保恢复温度低于熔断温度。"""
+    base_policy = base or GuardPolicy()
+    overrides = normalize_guard_policy(raw)
+    policy = replace(base_policy, **overrides) if overrides else base_policy
+    if policy.temp_resume_c >= policy.temp_cutoff_c:
+        raise ValueError(
+            f"硬件保护：恢复温度（{policy.temp_resume_c:.0f}°C）必须低于熔断温度"
+            f"（{policy.temp_cutoff_c:.0f}°C），否则一熔断就再也恢复不了")
+    return policy
 
 
 # ------------------------------------------------------------------ 状态
@@ -428,6 +474,8 @@ class ResourceGuard:
         self.device_name = device_name
         self.verbose = verbose
         self.governor = DutyCycleGovernor(self.policy, verbose=verbose)
+        self.requested_duty = (policy or self.policy).duty_cycle
+        self.live_duty = None
         self.watchdog = GuardWatchdog(
             self.policy, data_dir=data_dir, device_name=device_name,
             governor=self.governor, verbose=verbose, on_state=on_state,
@@ -438,6 +486,16 @@ class ResourceGuard:
     @property
     def state(self) -> GuardState:
         return self.watchdog.state
+
+    def set_duty(self, value):
+        duty = normalize_guard_policy({'duty_cycle': value})['duty_cycle']
+        self.requested_duty = duty
+        self.policy.duty_cycle = replace(self.policy, duty_cycle=duty).tuned_for(self.device_name).duty_cycle
+        return self.duty_state()
+
+    def duty_state(self):
+        return {'requested': self.requested_duty, 'effective': self.governor.effective_duty,
+                'slept_s': self.governor.last_report.get('slept_s'), 'level': self.state.level}
 
     def start(self) -> "ResourceGuard":
         if self._autostart and not self._started:
@@ -461,6 +519,8 @@ class ResourceGuard:
 
     def after_unit(self) -> dict:
         """每个单元结束后调用，按占空比让步。"""
+        if self.live_duty:
+            self.live_duty.poll()
         return self.governor.on_unit_done()
 
     def __enter__(self) -> "ResourceGuard":

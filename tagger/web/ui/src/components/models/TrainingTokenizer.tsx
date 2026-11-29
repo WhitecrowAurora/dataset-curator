@@ -26,7 +26,7 @@ export function TrainingTokenizer() {
     catch (e) { setMessage(e instanceof Error ? e.message : String(e)) }
     finally { setBusy(false) }
   }
-  return <SectionPanel title="训练文本 tokenizer" description="Qwen3.5-0.8B · 用于打标正文的 token 预算和冲突比较">
+  return <SectionPanel title="训练文本 tokenizer">
     <div className="space-y-3" data-training-tokenizer>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2 text-sm">

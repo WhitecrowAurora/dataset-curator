@@ -34,6 +34,12 @@ def reason(c, session, device, state):
         return "设备正在准备模型或检查／探测，完成后自动接单"
     if c.execute("SELECT 1 FROM managed_commands WHERE session_id=? AND status IN ('queued','accepted')", (session,)).fetchone():
         return "等待客户端确认已下发指令"
+    import dispatch
+    from scheduling.workspace_dispatch import preassigned_only
+    if preassigned_only(dispatch.workspace_of(c, device)):
+        return '工作区仅领取预派；等待符合本机模型、分项和任务范围的预派分片'
+    if device.get('queue_only'):
+        return '本机仅处理指定分片；当前指定范围内暂无可领取分项'
     return "当前没有符合本机能力、工作区或指定范围的空闲分片；有任务后自动领取"
 
 
@@ -64,11 +70,16 @@ def arrange(c, dispatch, session, device, state, cfg, caps, now):
     package=next_package(c,dispatch,device)
     if c.execute("SELECT 1 FROM leases WHERE device_id=? AND kind='active' AND status='open'", (device["device_id"],)).fetchone() is None:
         if package is None:
+            from scheduling.repository_settings import configurations, waiting
+            repository_configs = configurations(c)
             from assignments.preassignment import mismatch
             for target in c.execute("SELECT * FROM part_assignments WHERE target_type='user' AND target_id=?", (device['user_id'],)):
-                different = mismatch(dict(target), cfg, target['part'])
+                different = mismatch(dict(target), cfg, target['part'], requirements=repository_configs.get(target['repo']))
                 if different:
                     return '预派任务等待本机配置匹配：' + different + '；请退出托管后调整配置再开始'
+            message = waiting(c, dispatch, device, cfg)
+            if message:
+                return message
             return reason(c, session, device, state)
     changes={key:value for key,value in required(c,device,package).items()
              if cfg.get(key)!=value and permissions(caps).get(key, False)}

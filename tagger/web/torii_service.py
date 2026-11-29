@@ -4,13 +4,15 @@ from __future__ import annotations
 from pathlib import Path
 
 from ..config import ConfigError
+from ..inference.torii_runtime import CONTEXT_PER_SLOT, slot_count
 from . import downloads, review_models
 
 KEY = review_models.TORII_KEY
 
 
-def model_entry() -> dict:
-    item = next(x for x in review_models.catalog() if x["key"] == KEY)
+def model_entry(item=None) -> dict:
+    if item is None:
+        item = next(x for x in review_models.catalog() if x["key"] == KEY)
     configured = Path(item["configured_path"])
     configured = configured if configured.is_absolute() else downloads.ROOT / configured
     directory = configured.parent if configured.is_file() else configured
@@ -29,13 +31,12 @@ def model_entry() -> dict:
 
 
 def plan(engine, precision=None, slots=None) -> dict:
-    from ..inference.qwen35.runtime import MAX_BATCH_SIZE
     if engine not in ("llamacpp", "native"):
         return {"ok": False, "error": "ToriiGate 支持 llama.cpp / native，请切换引擎"}
     if precision not in (None, "q6"):
         return {"ok": False, "error": "ToriiGate 当前使用 Q6_K 权重，请选择 Q6"}
-    count = min(MAX_BATCH_SIZE, max(1, slots or 2)) if engine == "native" else 1
-    return {"ok": True, "model": KEY, "precision": "q6", "max_model_len": 8192,
+    count = slot_count(engine, slots)
+    return {"ok": True, "model": KEY, "precision": "q6", "max_model_len": CONTEXT_PER_SLOT,
             "slots": count, "max_num_seqs": count, "max_pixels": 1_000_000,
             "summary": f"ToriiGate-0.5 · {engine} · Q6_K · 并发 {count}"}
 

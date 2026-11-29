@@ -31,6 +31,8 @@ import time
 import uuid
 from pathlib import Path
 
+from .blob_stats import BlobStats
+
 # 块名只允许 64 位小写 hex（sha256）。这条校验是**路径穿越的第一道门**：
 # 不校验的话 `../` 或绝对路径能直接写到仓库外面去。
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -55,6 +57,7 @@ class BlobStore:
         # commit() 互斥（否则可能读到写了一半的 .chunks 清单，把正在被
         # 引用的块当孤儿删掉），但不需要挡住 put_stream 的整块写入。
         self._gc_lock = threading.Lock()
+        self._stats = BlobStats()
 
     # ---------------------------------------------------------------- 路径
 
@@ -336,25 +339,7 @@ class BlobStore:
                 "referenced": len(used)}
 
     def stats(self) -> dict:
-        files = 0
-        total = 0
-        if self.objects.is_dir():
-            for p in self.objects.rglob("*"):
-                if p.is_file():
-                    files += 1
-                    try:
-                        total += p.stat().st_size
-                    except OSError:
-                        continue
-        finished = 0
-        if self.files.is_dir():
-            # 引用表 *.chunks 是内部记账，*.verify.json 是校验报告——
-            # 都不是交付物；算进"文件数"会让人以为多传了一份
-            finished = sum(1 for p in self.files.rglob("*")
-                           if p.is_file()
-                           and not p.name.endswith((".chunks", ".part", ".verify.json")))
-        return {"chunks": files, "bytes": total, "files": finished,
-                "root": str(self.root), "referenced": len(self.referenced())}
+        return self._stats.snapshot(self)
 
     def reset(self) -> None:
         """清空仓库（测试/换目录用）。"""

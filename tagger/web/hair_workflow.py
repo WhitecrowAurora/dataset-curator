@@ -78,6 +78,7 @@ def run_caption_stages(args, job, run, hook):
     from functools import partial
     from ..client import ClientStats, _prov_base
     from ..inference.media_route import MediaRouter
+    from ..inference.torii_runtime import slot_count
     from .conflict_hair import service as hair_service
     svc = hair_service()
     settings = svc.settings.model_copy()
@@ -114,8 +115,8 @@ def run_caption_stages(args, job, run, hook):
             if job.stop_flag.is_set():
                 break
             lane = copy(caption_args)
-            if kind == "torii" and settings.torii_engine == "native" and not settings.torii_url:
-                lane.concurrency = max(1, int(args.concurrency or 2))
+            if kind == "torii" and not settings.torii_url:
+                lane.concurrency = slot_count(settings.torii_engine, args.concurrency)
             lane.model_name = getattr(settings, kind + "_model")
             lane.model_id = lane.model_name
             lane.caption_format = "torii" if kind == "torii" else ""
@@ -136,10 +137,9 @@ def run_caption_stages(args, job, run, hook):
                     if started:
                         return
                     url, model = svc.runtime.endpoint(kind, settings, slots=lane.concurrency)
-                    if kind == "torii" and settings.torii_engine == "native" and not settings.torii_url:
-                        from ..inference.qwen35.runtime import MAX_BATCH_SIZE
-                        job.push("log", message=f"Torii native：{lane.concurrency} 个在途请求，"
-                                 f"最多 {svc.runtime.fingerprint.get('slots', min(MAX_BATCH_SIZE, lane.concurrency))} 张连续处理")
+                    if kind == "torii" and not settings.torii_url:
+                        job.push("log", message=f"Torii {settings.torii_engine}：{lane.concurrency} 个在途请求，"
+                                 f"最多 {svc.runtime.fingerprint.get('slots', lane.concurrency)} 张连续处理")
                     client.base_url, client.model_name = url.rstrip("/"), model
                     client.pixel_cap = int(svc.runtime.fingerprint.get("max_pixels") or 0)
                     client.prov_base.update(_prov_base(

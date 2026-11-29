@@ -33,6 +33,8 @@ class ProgressWriter:
         self.stats = None
         self.image_id = ""
         self.lock = threading.RLock()
+        from .totals import Recorder
+        self.totals = Recorder.from_environment(mode)
 
     def on_part(self, part, task, stats):
         with self.lock:
@@ -43,6 +45,8 @@ class ProgressWriter:
         with self.lock:
             if task is not None:
                 self.parts.settle(kind, task, outcome, parts=("tag", "nl") if self.mode == "both" else (self.mode,))
+                if self.totals:
+                    self.totals.record(kind, task, outcome)
             self._write(stats, task)
 
     def _write(self, stats, task=None, *, final=False):
@@ -51,11 +55,14 @@ class ProgressWriter:
             self.image_id = task.image_id
         now = time.time()
         done = sum(getattr(stats, k, 0) for k in
-                   ("done", "skipped", "failed", "blacklisted", "busy", "blank_skipped"))
+                   ("done", "skipped", "failed", "blacklisted", "busy", "blank_skipped",
+                    "artist_skipped", "excused"))
         end = bool(getattr(stats, "input_complete", done >= stats.total)) and done >= stats.total
         if not final and not end and now - self.last < 1:
             return
         self.last = now
+        if self.totals:
+            self.totals.flush()
         elapsed = max(0.001, now - self.started)
         known = bool(getattr(stats, "input_complete", False))
         parts = self.parts.snapshot(stats.total, self.started, finished=final, total_known=known)

@@ -217,7 +217,11 @@ def repeat_ratio(text: str, n: int = 4) -> float:
 
 
 def looks_like_refusal(text: str) -> bool:
-    return bool(_REFUSAL_PATTERNS.search(text))
+    # 有描述正文时，引号中的图内台词不代表模型拒答。
+    body = re.sub(r'</?(?:CAPTION|TAGS)>', '', text, flags=re.I)
+    unquoted = _QUOTED.sub(" ", body)
+    # 整段拒答被引号包裹时仍检查原文。
+    return bool(_REFUSAL_PATTERNS.search(unquoted if re.search(r'\w', unquoted) else body))
 
 
 _TAG_ALIASES = {

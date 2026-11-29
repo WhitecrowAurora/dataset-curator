@@ -1,23 +1,18 @@
 import type { ReactNode } from 'react'
-import { Cpu, Moon, Sun, Server, Waypoints } from 'lucide-react'
+import { Cpu, Moon, Sun, Waypoints } from 'lucide-react'
 import type { CenterBrief, Health, TorchHint } from '../lib/api'
+import { briefConnection, connectionDotColor } from '../components/center/connectionStatus'
 import type { Theme } from '../lib/theme'
 import { cn } from '../lib/cn'
 import { StatusChip } from '../components/ui/launcher'
 import { PresetMenu } from '../components/PresetMenu'
 import { Sidebar, type NavItem } from './Sidebar'
 
-/**
- * 从 `describe()` 那一行长文本里只取卡名。
- *
- * 后端给的是 `[0] NVIDIA GeForce RTX 4070 Ti SUPER  16.0 GiB  CC 8.9  [fp8...]`，
- * 段与段之间是**两个空格**。以前按 `split(',')[0]` 取，那个逗号只出现在最后的
- * 特性列表里（`[fp8, no-fp4, int4]`），于是整串 `16.0 GiB  CC 8.9` 都被留在
- * 顶栏里，把卡名挤成 "RTX 4070 Ti S…"。显存和 CC 在依赖页看得到，顶栏只需要
- * 认出是哪张卡。
- */
 function gpuName(line: string): string {
-  return line.split(/\s{2,}/)[0].replace(/^\[\d+\]\s*/, '')
+  return line
+    .split(/\s{2,}/)[0]
+    .replace(/^\[\d+\]\s*/, '')
+    .replace(/^NVIDIA\s+(?:GeForce\s+)?/i, '')
 }
 
 /**
@@ -133,16 +128,19 @@ export function AppShell({
   /** 主区底部的全局状态条：所有页面都能看到"现在在跑什么" */
   statusBar?: ReactNode
 }) {
-  const gpu = health?.gpus?.[0]
-  // 灯看的是 online（此刻真的问得通），不是 linked（以前登录过）。
+  const gpus = health?.gpus ?? []
+  const gpu = gpus[0]
+  const gpuLabel = gpu
+    ? gpus.length > 1
+      ? `${gpuName(gpu)} ×${gpus.length}`
+      : gpuName(gpu)
+    : health
+      ? '未检测到显卡'
+      : '连接中…'
+  // 连接提示与执行状态分开；短暂波动使用中性提示。
   const online = center?.online ?? false
-  const centerTitle = !center
-    ? '调度中心：状态未知'
-    : online
-      ? `已连接调度中心${center.user_id ? `（${center.user_id}）` : ''}${center.running ? '，正在跑' : ''}`
-      : center.linked
-        ? `连不上调度中心：${center.reason || '检查网络或总机是否在跑'}`
-        : '还没连调度中心：点这里填地址和姓名'
+  const connection = briefConnection(center)
+  const centerTitle = `${connection.label}${center?.user_id ? `（${center.user_id}）` : ''}${connection.error ? `：${connection.error}` : ''}`
   return (
     <div className="flex h-screen w-full overflow-hidden bg-lx-bg font-sans text-lx">
       <Sidebar items={items} actions={actions} setup={setup} footer={footer} />
@@ -151,8 +149,7 @@ export function AppShell({
         {/* 保持顶栏菜单位于工作区之上。 */}
         <header className="lx-topbar relative z-30 flex h-12 shrink-0 items-center justify-between gap-4 border-b border-lx px-4 md:px-5">
           <div className="flex min-w-0 items-center gap-3">
-            {/* 调度中心的入口 + 连接灯。放左边是因为它和"这是哪台机器"同属
-                连接状态；右边已经挤了显卡、配置方案和任务状态片。 */}
+            {/* 调度中心的入口 + 连接灯。 */}
             <button
               type="button"
               onClick={onOpenCenter}
@@ -164,48 +161,32 @@ export function AppShell({
               <span
                 className={cn(
                   'h-1.5 w-1.5 shrink-0 rounded-full',
-                  online ? 'bg-lx-success' : 'bg-lx-warning',
+                  connectionDotColor(connection.tone),
                   online && center?.running && 'animate-pulse',
                 )}
                 aria-hidden="true"
               />
-              <span className="sr-only">{online ? '已连接' : '未连接'}</span>
+              <span className="sr-only">{connection.label}</span>
             </button>
 
             <span className="h-3.5 w-px shrink-0 bg-lx" aria-hidden="true" />
 
-            <div className="flex min-w-0 items-center gap-2 text-[11.5px] text-lx-muted">
-              <Server size={13} className="shrink-0" />
-              <span className="truncate font-mono">
-                {health ? health.platform : '正在连接本机服务…'}
-              </span>
-              {health && <span className="hidden shrink-0 text-lx-dim sm:inline">Python {health.python}</span>}
-            </div>
+            <span
+              className="flex min-w-0 items-center gap-1.5 text-[11.5px] text-lx-secondary"
+              title={gpus.length ? gpus.join('\n') : '未检测到 NVIDIA 显卡'}
+            >
+              <Cpu size={13} className="shrink-0 text-lx-muted" />
+              <span className="truncate font-mono">{gpuLabel}</span>
+            </span>
+
+            {health?.torch_hint ? (
+              <span className="h-3.5 w-px shrink-0 bg-lx" aria-hidden="true" />
+            ) : null}
+
+            <TorchHintChip hint={health?.torch_hint} onOpen={onOpenDeps} />
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
-            <span
-              className="hidden max-w-[300px] items-center gap-1.5 text-[11px] text-lx-muted lg:flex"
-              title={health?.gpus?.join('\n') ?? '未检测到 NVIDIA 显卡'}
-            >
-              <Cpu size={12} className="shrink-0" />
-              <span className="truncate font-mono">
-                {gpu ? gpuName(gpu) : '未检测到显卡'}
-              </span>
-            </span>
-
-            {/* 分隔线：不加的话档位紧贴显卡名，视觉上像同一个词
-                （"RTX 4070 Ti S… ● cu126" 读起来是一个东西）。 */}
-            {health?.torch_hint ? (
-              <span className="hidden h-3 w-px shrink-0 bg-lx lg:block" aria-hidden="true" />
-            ) : null}
-
-            {/* torch 档位提示。放显卡名右边的理由：它就是"这张卡该配哪个轮子"，
-                和显卡是同一件事。档位规则不在这里重写一遍——`torch_hint` 是从
-                依赖页那份 torch_plan() 推出来的，两处各写一份迟早会互相打脸。
-                窄屏不隐藏（换了机器才该看的就是这条），只把文字缩到最小。 */}
-            <TorchHintChip hint={health?.torch_hint} onOpen={onOpenDeps} />
-
             {/* 配置方案紧挨着状态片：它是"今天用哪套口径"，与运行状态同一排 */}
             <PresetMenu />
 

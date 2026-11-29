@@ -8,9 +8,9 @@
   window.FoxAllocation={mount:function(parent,ws,all,writable,refresh){
     var box=node('fieldset'),toolbar=node('div'),rows=node('div'),message=node('p'),save=button('保存分配'),selections={},userSelections={},views=[],busy=false;
     box.className='fp-allocation';toolbar.className='fp-allocation-toolbar';message.setAttribute('role','status');
-    box.append(node('legend','仓库设备分配'),toolbar,rows,message,save);parent.append(box);
-    var mode=field(toolbar,'分配模式',node('select')),view=field(toolbar,'配置视图',node('select'));
-    choices(mode,[['auto','自动'],['manual','手动']]);choices(view,[['simple','简化'],['detail','详细']]);
+    box.append(node('legend','仓库成员许可'),node('p','这里设置哪些成员可以处理仓库；分包派单方式在“派单”页设置。'),toolbar,rows,message,save);parent.append(box);
+    var mode=field(toolbar,'成员范围',node('select')),view=field(toolbar,'配置视图',node('select'));
+    choices(mode,[['auto','工作区全部成员'],['manual','仅指定成员']]);choices(view,[['simple','简化'],['detail','详细']]);
     mode.value=ws.allocation_mode||'auto';view.value='simple';
     var directory=window.FoxUsers.catalog(all,ws.ws_id),devices=directory.devices,groups=directory.groups;
     var valid=new Set(devices.map(function(d){return d.device_id;}));

@@ -1,15 +1,14 @@
 """复用分块通道接收历史检查产物，中心校验后再补登记。"""
 import json
-import os
-import shutil
 from pathlib import Path
+
+from delivery.storage import save_local
+from delivery.cache import upload_owner
 
 
 def local_file(store, row):
-    path = Path(row["local_path"]) if row["local_path"] else store.delivery.blobs.files / row["name"]
-    if not path.is_file():
-        raise ValueError("验收产物不存在，请重新回传")
-    return path
+    from delivery.uploads import local_file as received_file
+    return received_file(store.delivery, row)
 
 
 def publish(service, lease, device, body, publication):
@@ -18,6 +17,10 @@ def publish(service, lease, device, body, publication):
         raise ValueError("历史检查只接收规范化产物及 proof.json")
     rel = f"history/{device['device_id']}/{lease['lease_id']}/{filename}"
     with service.publish_lock:
+        replay = service.replay(rel, body, publication)
+        if replay:
+            service.cache.finish(upload_owner(lease, device), rel, body, replay, staged=False)
+            return replay
         done = service.blobs.commit(rel, body.get("chunks") or [], total_bytes=int(body.get("bytes") or 0))
         source = service.blobs.files / rel
         if filename == "proof.json":
@@ -32,23 +35,19 @@ def publish(service, lease, device, body, publication):
         dest = Path(service.default_dir) / rel
         if cfg["mode"] == "local":
             dest = Path(cfg["local_dir"]) / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        scratch = dest.with_name(dest.name + ".part")
-        shutil.copyfile(source, scratch)
         hf_repo, hf_path = "", ""
-        with publication():
-            os.replace(scratch, dest)
         if cfg["mode"] == "hf":
             hf_repo = cfg["hf_repo"]
             hf_path = "/".join(x for x in (cfg["hf_prefix"], rel) if x)
-            service.hf(cfg["hf_token"]).upload_file(path_or_fileobj=str(dest), path_in_repo=hf_path,
-                                                    repo_id=hf_repo, repo_type=cfg["hf_type"])
             with publication():
                 pass
+            service.hf(cfg["hf_token"]).upload_file(path_or_fileobj=str(source), path_in_repo=hf_path,
+                                                    repo_id=hf_repo, repo_type=cfg["hf_type"])
+        dest = save_local(source, dest, publication)
         with publication(), service.connect() as c:
             c.execute("INSERT OR REPLACE INTO files(name,repo,package,user_id,device_id,lease_id,sha256,size,local_path,hf_repo,hf_path) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                       (rel,lease["repo"],lease["pkg"],device["user_id"],device["device_id"],lease["lease_id"],done["sha256"],done["bytes"],str(dest),hf_repo,hf_path))
-        source.unlink(missing_ok=True)
-        source.with_name(source.name + ".chunks").unlink(missing_ok=True)
+            c.execute('DELETE FROM file_archives WHERE name=?', (rel,))
         done["verify"] = {"ok": True}
+        service.cache.finish(upload_owner(lease, device), rel, body, done)
         return done

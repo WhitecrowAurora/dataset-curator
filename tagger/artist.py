@@ -105,6 +105,7 @@ class ArtistRule:
     # NL 注入句式。`template`（默认）：自然句式、位置固定开头；
     # `bare`：旧行为，裸 `@名字` 直接接正文，仅用于回退对比。
     nl_style: str = "template"
+    force_inject: bool = False
 
     @classmethod
     def from_dict(cls, d: dict | None) -> "ArtistRule":
@@ -121,6 +122,7 @@ class ArtistRule:
             space_to_underscore=bool(d.get("space_to_underscore", True)),
             verbatim_names=bool(d.get("verbatim_names", True)),
             nl_style=_nl_style(d.get("nl_style")),
+            force_inject=bool(d.get("force_inject", False)),
             skip_when_missing=bool(d.get("skip_when_missing", False)),
         )
 

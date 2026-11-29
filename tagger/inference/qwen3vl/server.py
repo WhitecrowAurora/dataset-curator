@@ -23,6 +23,7 @@ def create_app(spec, engine_factory=load_engine, *, request_factory=caption_requ
         if spec.get("continuous_batching") and getattr(engine, "supports_continuous", True):
             scheduler = ContinuousScheduler(engine, spec["batch_size"],
                                              batch_window_s=spec.get("batch_window_s", 0.01))
+            app.state.runtime_info = {**(app.state.runtime_info or {}), "adaptive_scheduling": False}
         else:
             scheduler = BatchScheduler(engine, spec["batch_size"],
                                        batch_window_s=spec.get("batch_window_s", 0.01))

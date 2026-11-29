@@ -3,14 +3,14 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import sqlite3
 import threading
-import time
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from .blobs import BlobStore
+from .cache import UploadCache, upload_owner
+from .storage import save_local
 
 
 class Delivery:
@@ -21,13 +21,16 @@ class Delivery:
         self.blobs = BlobStore(Path(artifact_dir) / "transfer")
         self.lock = threading.RLock()
         self.publish_lock = threading.RLock()
-        self.next_cleanup = 0.0
+        self.cache = UploadCache(self.blobs)
         Path(self.default_dir).mkdir(parents=True, exist_ok=True)
         with self.connect() as c:
             c.execute("CREATE TABLE IF NOT EXISTS files (name TEXT PRIMARY KEY, repo TEXT,"
                       "package TEXT, user_id TEXT, device_id TEXT, lease_id TEXT,"
                       "sha256 TEXT, size INTEGER, local_path TEXT, hf_repo TEXT, hf_path TEXT,"
                       "received_at REAL DEFAULT (unixepoch()))")
+            c.execute('CREATE INDEX IF NOT EXISTS idx_files_device_package ON files(device_id,user_id,repo,package)')
+            from .archive import ensure_schema
+            ensure_schema(c)
 
     @contextmanager
     def connect(self):
@@ -136,6 +139,10 @@ class Delivery:
         rel = f"{namespace}/{device['device_id']}/{lease['lease_id']}/{filename}"
         self.blobs._safe_rel(rel)
         with self.publish_lock:
+            replay = self.replay(rel, body, publication)
+            if replay:
+                self.cache.finish(upload_owner(lease, device), rel, body, replay, staged=False)
+                return replay
             done = self.blobs.commit(rel, body.get("chunks") or [],
                                      total_bytes=int(body.get("bytes") or 0))
             source = self.blobs.files / rel
@@ -159,17 +166,8 @@ class Delivery:
             local_path, hf_repo, hf_path = "", "", ""
             if cfg["mode"] == "local":
                 dest = Path(cfg["local_dir"]) / rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
                 if dest.resolve().is_relative_to(Path(cfg["local_dir"]).resolve()) is False:
                     raise ValueError("保存位置超出所选目录")
-                scratch = dest.with_name(dest.name + ".part")
-                with source.open("rb") as r, scratch.open("wb") as w:
-                    shutil.copyfileobj(r, w, 1 << 20)
-                    w.flush()
-                    os.fsync(w.fileno())
-                with publication():
-                    os.replace(scratch, dest)
-                local_path = str(dest)
             else:
                 hf_repo = cfg["hf_repo"]
                 hf_path = "/".join(x for x in (cfg["hf_prefix"], rel) if x)
@@ -179,30 +177,33 @@ class Delivery:
                     path_or_fileobj=str(source), path_in_repo=hf_path, repo_id=hf_repo,
                     repo_type=cfg["hf_type"], commit_message=f"Receive {lease['pkg']}")
                 dest = Path(self.default_dir) / rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(source, dest)
-                local_path = str(dest)
+            local_path = str(save_local(source, dest, publication))
             with publication(), self.connect() as c:
                 c.execute("INSERT OR REPLACE INTO files(name,repo,package,user_id,device_id,"
                           "lease_id,sha256,size,local_path,hf_repo,hf_path) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                           (rel, lease["repo"], lease["pkg"], device["user_id"], device["device_id"],
                            lease["lease_id"], done["sha256"], done["bytes"],local_path,hf_repo,hf_path))
-            # 已经发布；清掉中转成品，内容块保留给断点续传。不会触碰最终文件。
-            source.unlink(missing_ok=True)
-            source.with_name(source.name + ".chunks").unlink(missing_ok=True)
-            # 中转缓存只服务续传；最终产物不参与清理。成功发布后每小时清一次
-            # 超过一天仍未被复用的孤立块，避免在线储存仍永久占用服务器磁盘。
-            if time.monotonic() >= self.next_cleanup:
-                self.next_cleanup = time.monotonic() + 3600
-                try:
-                    self.blobs.gc(dry_run=False, linger_hours=24)
-                except OSError:
-                    pass
+                c.execute('DELETE FROM file_archives WHERE name=?', (rel,))
             done["name"] = filename
             done["verify"] = {"ok": True, "rows": count}
+            self.cache.finish(upload_owner(lease, device), rel, body, done)
             return done
+
+    def replay(self, name, body, publication):
+        saved = self.cache.replay(name, body)
+        if saved:
+            with self.connect() as c:
+                row = c.execute('SELECT f.sha256,f.size,f.local_path,a.name archived FROM files f'
+                                ' LEFT JOIN file_archives a ON a.name=f.name AND a.sha256=f.sha256'
+                                ' WHERE f.name=?', (name,)).fetchone()
+            if (row and (row['sha256'], row['size']) == (saved['sha256'], saved['bytes'])
+                    and (row['archived'] or Path(row['local_path']).is_file())):
+                with publication():
+                    return saved
 
     def files(self, repo, package):
         with self.connect() as c:
             return [dict(r) for r in c.execute(
-                "SELECT * FROM files WHERE repo=? AND package=? ORDER BY received_at", (repo,package))]
+                "SELECT f.*,CASE WHEN a.name IS NULL THEN 'online' ELSE 'archived' END storage_status,"
+                "a.archive_location,a.archived_at FROM files f LEFT JOIN file_archives a"
+                " ON a.name=f.name AND a.sha256=f.sha256 WHERE repo=? AND package=? ORDER BY received_at", (repo,package))]

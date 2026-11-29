@@ -72,7 +72,7 @@ def execute(history, command, session, cancel):
     folder.mkdir(parents=True, exist_ok=True)
     output = folder / "artifacts-history.jsonl"
     output.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in (rows or normalized)), encoding="utf-8")
-    proof = {"expected_ids": expected, "source_sha256": digest.hexdigest(),
+    proof = {"expected_ids": expected, "source_sha256": digest.hexdigest(), "local_fingerprint": local['fingerprint'],
              "source_bytes": source.stat().st_size, "report": report}
     write_json(folder / "proof.json", proof)
     headers = {"X-Fox-User": quote(session.identity["user_id"], safe=""),

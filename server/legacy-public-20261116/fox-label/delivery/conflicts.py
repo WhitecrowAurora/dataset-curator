@@ -43,6 +43,8 @@ def ensure_schema(c):
               "source_sha256 TEXT NOT NULL,image_id TEXT NOT NULL,part TEXT NOT NULL,variants_json TEXT NOT NULL,"
               "state TEXT NOT NULL,chosen INTEGER,actor TEXT NOT NULL DEFAULT '',updated_at REAL NOT NULL,"
               "PRIMARY KEY(repo,pkg,source_sha256,image_id,part))")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_conflict_pending ON artifact_conflicts"
+              "(repo,pkg,source_sha256,part) WHERE state='pending'")
 
 
 def records(c, repo, pkg, sha):
@@ -52,13 +54,13 @@ def records(c, repo, pkg, sha):
 
 def blocked(c):
     result = {}
-    for row in c.execute("SELECT a.repo,a.pkg,a.part FROM artifact_conflicts a JOIN packages p"
+    for row in c.execute("SELECT DISTINCT a.repo,a.pkg,a.part FROM artifact_conflicts a JOIN packages p"
                          " ON p.repo=a.repo AND p.id=a.pkg AND p.sha256=a.source_sha256 WHERE a.state='pending'"):
         result.setdefault((row['repo'], row['pkg']), set()).add(row['part'])
     for row in c.execute("SELECT a.repo,a.pkg FROM source_rejections a JOIN packages p"
                          " ON p.repo=a.repo AND p.id=a.pkg AND p.sha256=a.source_sha256 WHERE a.rows_json<>'[]'"):
         result.setdefault((row['repo'], row['pkg']), set()).update(('tag', 'nl'))
-    for row in c.execute("SELECT a.repo,a.pkg,a.report_json FROM package_artifacts a JOIN packages p"
+    for row in c.execute("SELECT a.repo,a.pkg,a.report_json FROM package_artifacts a INDEXED BY idx_artifact_report JOIN packages p"
                          " ON p.repo=a.repo AND p.id=a.pkg AND p.sha256=a.source_sha256"):
         problems = json.loads(row['report_json']).get('conflicts', [])
         parts = {p for p in ('tag', 'nl') if any(': ' + p + ' 内容冲突' in message for message in problems)}

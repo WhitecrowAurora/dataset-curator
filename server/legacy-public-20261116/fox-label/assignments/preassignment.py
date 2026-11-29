@@ -40,8 +40,8 @@ def requirements(value, mode):
     return {key: merged[key] for key in fields if key in value and merged[key] not in ('', 0)}
 
 
-def mismatch(target, current, part, allow_tuning=None):
-    expected = json.loads(target.get('config') or '{}')
+def mismatch(target, current, part, allow_tuning=None, requirements=None):
+    expected = {**json.loads(target.get('config') or '{}'), **(requirements or {})}
     fields = TAG_FIELDS if part == 'tag' else NL_FIELDS
     different = [key for key in fields if key not in ('concurrency', 'tag_batch')
                  and key in expected and current.get(key) != expected[key]
@@ -170,6 +170,8 @@ def states(c, dispatch, assignments):
         device['permitted'] = set(repo_order(c, device, dispatch.workspace_of(c, device)))
         online_users.setdefault(device['user_id'], []).append(device)
     result = {}
+    from scheduling.repository_settings import configurations
+    repository_configs = configurations(c)
     for target in assignments:
         if target['target_type'] != 'user':
             continue
@@ -182,7 +184,7 @@ def states(c, dispatch, assignments):
             message = '成员已暂停，等待恢复'
         else:
             ready = [d for d in online if d['desired'] == 'running'
-                     and not mismatch(target, d['configuration'], target['part'])
+                     and not mismatch(target, d['configuration'], target['part'], requirements=repository_configs.get(target['repo']))
                      and target['repo'] in d['permitted']]
             message = '待设备领取' if ready else '待符合模型配置及仓库许可的设备'
         result[key] = message

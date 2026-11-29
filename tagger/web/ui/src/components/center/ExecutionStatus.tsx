@@ -36,14 +36,23 @@ export function ExecutionStatus({ state, busy = false, onResume, onForceContinue
     </div>
     {delivery && <div className="mt-3 space-y-1 text-xs text-lx-muted">
       <p>{delivery.package} · {({ downloading: '正在下载原始分片', download_failed: '分片下载失败，尚未开始打标或回传',
+        waiting_model: '任务已暂停，等待本机模型就绪',
         processing: '分片已就绪，正在准备或执行打标', uploading: '文件上传中', verifying: '文件已上传，等待中心验收',
         checked: '中心已接收，等待登记', completed: '中心验收及登记完成', pending: '已回传，等待中心核验',
-        incomplete: '已保存成功结果，仍有失败、漏项或冲突，尚未整片完成',
-        rejected: '中心验收未通过，已停止自动重试', retrying: '回传暂时失败，等待自动补传' } as Record<string, string>)[delivery.status] ?? delivery.status}</p>
-      {delivery.error && <p className="text-lx-warning">{delivery.error}</p>}
-      {review && <>
-        <p>有 {review.review_count} 条画师前缀需要核对。请退出托管，在「本地已做结果」核对后使用「强制重新注入并上报」，无需重跑模型。</p>
-        <details><summary className="cursor-pointer">查看画师验收明细</summary>
+        incomplete: delivery.report?.partial_registered ? '中心已登记部分失败，成功图片已保留' : '已保存成功结果，仍有失败、漏项或冲突，尚未整片完成',
+        auth_failed: '身份或权限校验失败，请检查连接配置；本地产物保留',
+        conflict: '本次请求与中心状态冲突，请查看下方原因；本地产物保留',
+        rejected: '中心拒绝本次请求，已停止自动重试', retrying: '回传暂时失败，等待自动补传' } as Record<string, string>)[delivery.status] ?? delivery.status}</p>
+      {delivery.error && (
+        <p className="text-lx-warning">
+          {delivery.error.replace(/^(?:GET|POST|PUT|DELETE)\s+\/[^\s]+\s*→\s*HTTP\s+\d+\s*/i, '')}
+        </p>
+      )}
+      {review && review.review_count > 0 && (delivery.status === 'rejected' || delivery.status === 'artist_review') && <>
+        <p className="text-lx-warning">
+          有 {review.review_count} 项画师冲突，可在上方「查看并处理」中直接补报。
+        </p>
+        <details><summary className="cursor-pointer">查看核对明细（{review.review_count} 条）</summary>
           {review.review_samples.map(r => <p key={`${r.image_id}/${r.part}`} className="mt-1 break-all text-lx-warning">
             图片 {r.image_id} · 原前缀：{r.existing_prefix} · 表中画师：{r.artists.join('、')}
           </p>)}

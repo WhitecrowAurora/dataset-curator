@@ -15,6 +15,7 @@ class History:
         self.inventory = Inventory(center)
         self.path = center.dir / "history-reports.json"
         self.running = False
+        self.comparison = {}
         self.status = "idle"
         self.message = ""
         self.cancel = threading.Event()
@@ -62,7 +63,9 @@ class History:
             saved = reports.get(row['id'], {})
             if saved.get('fingerprint') != row['fingerprint']:
                 saved = {}
-            items.append({**row, 'local_status': row['status'], **saved})
+            fingerprint, remote = self.comparison.get(row['id'], (None, 'unknown'))
+            items.append({**row, 'local_status': row['status'], **saved,
+                          'remote_status': remote if fingerprint == row['fingerprint'] else 'unknown'})
         blocked = '请先停止当前打标，再核对或补注入历史产物' if self.center.runtime.active or self.center.runtime.working or (getattr(self.center,'offline',None) and self.center.offline.running) else ''
         return {"running": self.running, "status": self.status, "message": self.message, 'blocked_reason':blocked,
                 "items": items,

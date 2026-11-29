@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import dataclasses
+import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -17,18 +18,50 @@ class Cancelled(RuntimeError):
     pass
 
 
+def resolve_nl_profile(cfg, gpus):
+    engine = cfg["nl_engine"]
+    overrides = dict(model_override=cfg["nl_model"] or None, precision_override=cfg["nl_precision"],
+                     max_model_len_override=cfg.get("max_model_len") or None,
+                     gpu_mem_override=cfg["gpu_mem"] or None)
+    if engine in ("llamacpp", "native"):
+        if engine == "native":
+            from ...inference.qwen3vl.runtime import resolve_device_profile
+        else:
+            from ..service_start import resolve_device_profile
+        profile, physical_index = resolve_device_profile(cfg["nl_device"], **overrides)
+        idx = next((i for i, gpu in enumerate(gpus) if gpu.index == physical_index), 0)
+        return profile, idx, gpus[idx] if gpus and profile.device_name != "CPU" else None
+    if not gpus:
+        raise ConfigError("没有可用的 NVIDIA 显卡")
+    idx = 0 if cfg["nl_device"] == "auto" else int(cfg["nl_device"][5:])
+    if idx >= len(gpus):
+        raise ConfigError(f"设备 {cfg['nl_device']} 不存在")
+    gpu = gpus[idx]
+    return resolve_profile(load_tier_table(DEFAULT_TIERS), gpu, **overrides), idx, gpu
+
+
 def options() -> dict:
     catalog = models.catalog()
     for item in catalog["vlm"]:
         item.update(models.weight_summary(item, Path(item["local_abs"])))
-    from ..torii_service import model_entry
-    catalog["vlm"].append(model_entry())
+    catalog["vlm"].append(catalog["torii"])
     engine_status = {engine: dict(zip(("available", "reason"), VLLM.local_capability(engine)))
                      for engine in nl_engine.ENGINES}
+    gpus = visible_gpus()
+    if (not engine_status["vllm"]["available"] and sys.platform == "linux"
+            and any(g.compute_cap and g.compute_cap >= (7, 5) for g in gpus)):
+        from ...model_loader import check_environment
+        try:
+            check_environment(require_installed=False)
+        except ConfigError as exc:
+            engine_status["vllm"]["reason"] = str(exc)
+        else:
+            engine_status["vllm"]["installable"] = True
     return {"tag_models": catalog["tag"], "nl_models": catalog["vlm"],
             "devices": [{"value": f"cuda:{i}", "physical_index": g.index,
-                         "name": g.name, "vram_gb": g.vram_gb}
-                        for i, g in enumerate(visible_gpus())],
+                         "name": g.name, "vram_gb": g.vram_gb,
+                         "compute_cap": g.compute_cap}
+                        for i, g in enumerate(gpus)],
             "engines": [engine for engine, status in engine_status.items() if status["available"]],
             "engine_status": engine_status}
 
@@ -98,6 +131,11 @@ class InferenceRuntime:
         from ..jobs import MANAGER
         if MANAGER.running() is not None:
             raise ConfigError("已有本机打标任务正在运行，请先停止")
+        if self.owned_started is not None and cfg['inference_source'] == 'local':
+            self.phase("unloading_service", "卸载上一分片的模型，释放显存")
+            self.stop(True)
+        if cancel.is_set():
+            raise Cancelled("已停止准备")
         catalog = models.catalog()
         if cfg["mode"] != "nl" and cfg["tag_backend"] != "none":
             item = next((x for x in catalog["tag"] if x["backend"] == cfg["tag_backend"]), None)
@@ -116,42 +154,10 @@ class InferenceRuntime:
         if self.local_required and torii:
             self._prepare_torii(cfg, token, cancel, gpus)
         elif self.local_required:
-            if cfg["nl_engine"] in ("llamacpp", "native"):
-                if cfg["nl_engine"] == "native":
-                    from ...inference.qwen3vl.runtime import resolve_device_profile
-                else:
-                    from ..service_start import resolve_device_profile
-                profile, physical_index = resolve_device_profile(cfg["nl_device"],
-                    model_override=cfg["nl_model"] or None, precision_override=cfg["nl_precision"],
-                    max_model_len_override=cfg.get('max_model_len') or None,
-                    gpu_mem_override=cfg["gpu_mem"] or None)
-                idx = next((i for i, g in enumerate(gpus) if g.index == physical_index), 0)
-                gpu = gpus[idx] if gpus and profile.device_name != "CPU" else None
-            elif not gpus:
-                raise ConfigError("没有可用的 NVIDIA 显卡")
-            else:
-                idx = 0 if cfg["nl_device"] == "auto" else int(cfg["nl_device"][5:])
-                if idx >= len(gpus):
-                    raise ConfigError(f"设备 {cfg['nl_device']} 不存在")
-                gpu = gpus[idx]
-                profile = resolve_profile(load_tier_table(DEFAULT_TIERS), gpu,
-                                      model_override=cfg["nl_model"] or None,
-                                      precision_override=cfg["nl_precision"],
-                                      max_model_len_override=cfg.get('max_model_len') or None,
-                                      gpu_mem_override=cfg["gpu_mem"] or None)
+            profile, idx, gpu = resolve_nl_profile(cfg, gpus)
             cfg["nl_model"] = profile.model.key
             self._prepare_weights(cfg, profile, token, cancel)
-            if cfg["nl_engine"] in ("llamacpp", "native"):
-                profile, _ = resolve_device_profile(cfg["nl_device"],
-                    model_override=cfg["nl_model"], precision_override=cfg["nl_precision"],
-                    max_model_len_override=cfg.get('max_model_len') or None,
-                    gpu_mem_override=cfg["gpu_mem"] or None)
-            elif gpu is not None:
-                profile = resolve_profile(load_tier_table(DEFAULT_TIERS), gpu,
-                                      model_override=cfg["nl_model"],
-                                      precision_override=cfg["nl_precision"],
-                                      max_model_len_override=cfg.get('max_model_len') or None,
-                                      gpu_mem_override=cfg["gpu_mem"] or None)
+            profile, idx, gpu = resolve_nl_profile(cfg, gpus)
             # 同卡为分类模型预留显存；只调整并发与资源，不改变精度。
             if cfg["tag_device"] == "auto" and cfg["mode"] == "both":
                 other = next((i for i in range(len(gpus)) if i != idx), None)
@@ -262,18 +268,22 @@ class InferenceRuntime:
             if MANAGER.running() is not None or MULTI.status in ("starting", "ready", "partial", "stopping"):
                 raise ConfigError("已有任务或多卡服务正在运行，请先停止后开工")
             state = VLLM.snapshot()
-            if state["status"] in ("starting", "ready", "stopping"):
+            while state["status"] == "stopping":
+                if cancel.wait(0.25):
+                    raise Cancelled("已停止准备")
+                state = VLLM.snapshot()
+            if state["status"] in ("starting", "ready"):
                 matches = state["port"] == port and all(state["overrides"].get(k) == v for k, v in opts.items())
-                if not matches and self.owned_started == state["started"]:
-                    VLLM.stop()
-                    state = VLLM.start(port=port, **opts)
-                    self.owned_started = state["started"]
-                    matches = True
-                if not matches:
+                if not matches and self.owned_started != state["started"]:
                     raise ConfigError("本机已有不同配置的模型服务，请先停止或选择使用已有服务")
-            else:
-                state = VLLM.start(port=port, **opts)
                 self.owned_started = state["started"]
+                self.phase("unloading_service", "卸载已有 NL 模型，释放显存后重新加载")
+                self.stop(True)
+            if cancel.is_set():
+                raise Cancelled("已停止准备")
+            self.phase("starting_service", "启动 NL 模型服务")
+            state = VLLM.start(port=port, **opts)
+            self.owned_started = state["started"]
             self.service_started = state["started"]
         try:
             ready = self._wait(cancel, VLLM.snapshot, "NL 服务启动")

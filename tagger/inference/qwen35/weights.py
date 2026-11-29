@@ -134,15 +134,21 @@ def load_model(metadata, gguf, mmproj, *, device="cpu", dtype=torch.float32, opt
         rotary_config = (config.vision_config if hasattr(model.model.visual.rotary_pos_emb, "config")
                          else config.vision_config.hidden_size // config.vision_config.num_heads // 2)
         model.model.visual.rotary_pos_emb = Qwen3_5VisionRotaryEmbedding(rotary_config)
-    if model.triton_projections:
+    if torch.device(device).type == "cuda":
         from .attention import configure as configure_attention
+
+        configure_attention(model)
+    if model.triton_projections:
         from .kernels.convolution import update as conv_update
         from .normalization import configure as configure_normalization
+        from .rotary import configure as configure_rotary
         from .projections import PackedMLP
-        configure_attention(model)
+        from .linear_decode import configure as configure_linear_decode
         configure_normalization(model)
+        configure_rotary(model)
         for layer in language.layers:
             layer.mlp = PackedMLP(layer.mlp)
             if hasattr(layer, "linear_attn") and hasattr(layer.linear_attn, "causal_conv1d_update"):
                 layer.linear_attn.causal_conv1d_update = conv_update
+                configure_linear_decode(layer.linear_attn)
     return model.eval()

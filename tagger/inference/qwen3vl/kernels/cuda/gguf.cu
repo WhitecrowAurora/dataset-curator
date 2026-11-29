@@ -55,8 +55,51 @@ extern "C" __global__ void dequantize(const unsigned char* w, unsigned short* y,
         y[(long long)row * width + col] = to_half(weight_at(w + (long long)row * stride, col));
 }
 
+#if KIND == 6
+// A lane consumes eight values from each Q6_K block, in increasing column order.
+// Four of those share the same high bits byte, and each pair shares a low byte.
+template<int Slots>
+__device__ void q6_dot(const unsigned short* x, const unsigned char* w, unsigned short* y,
+                       int rows, int width, int stride) {
+    int row = blockIdx.x * 4 + threadIdx.x / 32;
+    int lane = threadIdx.x % 32;
+    if (row >= rows) return;  // row is uniform within the warp
+    const unsigned char* b = w + (long long)row * stride;
+    float sums[Slots] = {};
+    for (int col = 0; col < width; col += 256, b += 210) {
+        float d = half_at(b, 208);
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            int low0 = b[half * 64 + lane], low1 = b[half * 64 + 32 + lane];
+            int high = b[128 + half * 32 + lane];
+            #pragma unroll
+            for (int group = 0; group < 4; ++group) {
+                int low = group % 2 == 0 ? low0 : low1;
+                int q = ((low >> (group / 2 * 4)) & 15) | (((high >> (2 * group)) & 3) << 4);
+                int scale = (signed char)b[192 + half * 8 + group * 2 + lane / 16];
+                float weight = from_half(to_half((d * (float)scale) * (float)(q - 32)));
+                int i = col + half * 128 + group * 32 + lane;
+                #pragma unroll
+                for (int s = 0; s < Slots; ++s)
+                    sums[s] += weight * from_half(x[(long long)s * width + i]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int s = 0; s < Slots; ++s) {
+        for (int offset = 16; offset > 0; offset /= 2)
+            sums[s] += __shfl_down_sync(0xffffffff, sums[s], offset);
+        if (lane == 0) y[(long long)s * rows + row] = to_half(sums[s]);
+    }
+}
+#endif
+
 extern "C" __global__ void gemv(const unsigned short* x, const unsigned char* w,
                                unsigned short* y, int rows, int width, int stride) {
+#if KIND == 6
+    q6_dot<1>(x + (long long)blockIdx.y * width, w, y + (long long)blockIdx.y * rows,
+              rows, width, stride);
+#else
     int row = blockIdx.x * 4 + threadIdx.x / 32;
     int lane = threadIdx.x % 32;
     float sum = 0;
@@ -73,4 +116,43 @@ extern "C" __global__ void gemv(const unsigned short* x, const unsigned char* w,
         sum += __shfl_down_sync(0xffffffff, sum, offset);
     if (row < rows && lane == 0)
         y[(long long)blockIdx.y * rows + row] = to_half(sum);
+#endif
+}
+
+extern "C" __global__ void gemv_batch(const unsigned short* x, const unsigned char* w,
+                                     unsigned short* y, int rows, int width, int stride, int batch) {
+#if KIND == 6
+    int first = blockIdx.y * 4;
+    x += (long long)first * width;
+    y += (long long)first * rows;
+    switch (batch - first) {
+        case 1: q6_dot<1>(x, w, y, rows, width, stride); break;
+        case 2: q6_dot<2>(x, w, y, rows, width, stride); break;
+        case 3: q6_dot<3>(x, w, y, rows, width, stride); break;
+        default: q6_dot<4>(x, w, y, rows, width, stride); break;
+    }
+#else
+    int row = blockIdx.x * 4 + threadIdx.x / 32;
+    int lane = threadIdx.x % 32;
+    int first = blockIdx.y * 4;
+    float sum[4] = {0, 0, 0, 0};
+    if (row < rows) {
+        const unsigned char* weights = w + (long long)row * stride;
+        for (int col = lane; col < width; col += 32) {
+            float weight = from_half(to_half(weight_at(weights, col)));
+            #pragma unroll
+            for (int slot = 0; slot < 4; ++slot) {
+                if (first + slot < batch)
+                    sum[slot] += weight * from_half(x[(long long)(first + slot) * width + col]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int slot = 0; slot < 4; ++slot) {
+        for (int offset = 16; offset > 0; offset /= 2)
+            sum[slot] += __shfl_down_sync(0xffffffff, sum[slot], offset);
+        if (row < rows && lane == 0 && first + slot < batch)
+            y[(long long)(first + slot) * rows + row] = to_half(sum[slot]);
+    }
+#endif
 }

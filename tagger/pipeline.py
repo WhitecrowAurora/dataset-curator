@@ -530,6 +530,7 @@ def pack_items(
     artist_prefix: str = "@",
     inject_artist: bool = False,
     inject_artist_tags: bool | None = None,
+    force_artist: bool = False,
     naming: Mapping[str, object] | None = None,
     on_sample: Callable[[TagItem], None] | None = None,
     on_skip: Callable[[TagItem, str], None] | None = None,
@@ -538,7 +539,7 @@ def pack_items(
     should_stop: Callable[[], bool] | None = None,
     guard=None,
     check_space: bool = True,
-    excluded_ids: set[str] | None = None,
+    excluded_ids: set[str | tuple[str, str]] | None = None,
 ) -> PackReport:
     """读打标产物 + 原图，封成配置好的归档。
 
@@ -753,7 +754,10 @@ def pack_items(
                 if not payload or payload.get("ok") is not True:
                     # 已知"合法无产物"的图：算跳过，不算缺失。放在读产物之后
                     # 而不是之前，是为了万一它后来被补打成功了仍能正常入包。
-                    if excluded_ids and item.image_id in excluded_ids:
+                    from .inference.failure_ledger import shard_name
+                    if excluded_ids and (item.image_id in excluded_ids
+                            or (shard_name(item.source or item.path), item.image_id) in excluded_ids
+                            or ("", item.image_id) in excluded_ids):
                         report.skipped_done += 1
                         if on_skip is not None:
                             try:
@@ -790,6 +794,19 @@ def pack_items(
                 artist_tag = f"{artist_prefix}{item.artist}" if item.artist else ""
                 tag_text = str(payload.get("tag") or "")
                 caption = str(payload.get("caption") or payload.get("nl") or "")
+                meta_tags = tag_names(payload.get("tags"))
+                if force_artist and artist_tag and item.artist_source == 'table':
+                    from .artist_reinject import force_body, force_tags
+                    if inject_artist_tags and tag_text:
+                        meta_tags = force_tags([t.strip() for t in tag_text.split(',') if t.strip()], artist_tag)
+                        tag_text = ', '.join(meta_tags)
+                    if inject_artist and caption:
+                        if payload.get('artist_injected') == 'template':
+                            from . import artist_templates
+                            language = artist_templates.route_lang(payload.get('caption_language'))
+                            caption = artist_templates.render(item.artists or [item.artist], language, force_body(caption))
+                        else:
+                            caption = prepend_tag(force_body(caption), artist_tag)
                 if artist_tag:
                     if inject_artist_tags and tag_text:
                         tag_text = prepend_tag(tag_text, artist_tag)
@@ -809,7 +826,7 @@ def pack_items(
                     "source": Path(item.source).name if item.source else "",
                     "width": w,
                     "height": h,
-                    "tags": tag_names(payload.get("tags")),
+                    "tags": meta_tags,
                     "rating": payload.get("rating") or {},
                     "tag_backend": payload.get("tag_backend") or "",
                     "provenance": payload.get("provenance") or {},

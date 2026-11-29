@@ -286,8 +286,9 @@ class BlobStore:
         with self._gc_lock:
             return self._gc_locked(dry_run=dry_run, linger_hours=linger_hours)
 
-    def _gc_locked(self, *, dry_run: bool, linger_hours: float) -> dict:
-        used = self.referenced()
+    def _gc_locked(self, *, dry_run: bool, linger_hours: float,
+                   protected=(), completed=()) -> dict:
+        used = self.referenced() | set(protected)
         cutoff = time.time() - linger_hours * 3600
         victims: list[Path] = []
         freed = 0
@@ -303,7 +304,7 @@ class BlobStore:
                     st = p.stat()
                 except OSError:
                     continue
-                if st.st_mtime > cutoff:
+                if p.name not in completed and st.st_mtime > cutoff:
                     kept += 1
                     continue
                 victims.append(p)

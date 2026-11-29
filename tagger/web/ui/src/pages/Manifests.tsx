@@ -111,7 +111,7 @@ function ShardRow({ s }: { s: BlobShardReport }) {
   )
 }
 
-export function Manifests() {
+export function Manifests({ embedded = false }: { embedded?: boolean }) {
   const [data, setData] = useState<BlobManifests | null>(null)
   const [busy, setBusy] = useState(false)
   const [verifying, setVerifying] = useState<string | null>(null)
@@ -152,28 +152,31 @@ export function Manifests() {
   const unbalanced = sum ? sum.only_tag + sum.only_nl : 0
   const failed = data?.shards.filter((s) => s.verified?.ok === false).length ?? 0
 
-  return (
-    <div className="flex h-full flex-col">
-      <PageHeader
-        title="打标清单"
-        actions={
-          <button
-            type="button"
-            className="lx-btn-ghost text-[11px]"
-            onClick={load}
-            disabled={busy}
-          >
-            {busy ? (
-              <Loader2 size={12} className="mr-1.5 inline animate-spin" />
-            ) : (
-              <RefreshCw size={12} className="mr-1.5 inline" />
-            )}
-            刷新
-          </button>
-        }
-      />
+  const refreshAction = (
+    <button
+      type="button"
+      className="lx-btn-ghost text-[11px]"
+      onClick={load}
+      disabled={busy}
+    >
+      {busy ? (
+        <Loader2 size={12} className="mr-1.5 inline animate-spin" />
+      ) : (
+        <RefreshCw size={12} className="mr-1.5 inline" />
+      )}
+      刷新
+    </button>
+  )
 
-      <div className="min-h-0 flex-1 overflow-auto p-4">
+  return (
+    <div className={embedded ? 'flex flex-col gap-3.5' : 'mx-auto lx-page-enter flex h-full max-w-6xl flex-col gap-3.5'}>
+      {embedded ? (
+        <div className="flex items-center justify-end gap-2">{refreshAction}</div>
+      ) : (
+        <PageHeader title="打标清单" actions={refreshAction} />
+      )}
+
+      <div className="min-h-0 flex-1 overflow-auto">
         {error && (
           <div className="mb-3">
             <ErrorBox error={error} />

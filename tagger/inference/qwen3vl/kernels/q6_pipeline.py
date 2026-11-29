@@ -18,7 +18,10 @@ def _product(X, W, Y, M: gl.constexpr, N: gl.constexpr, K: gl.constexpr,
     mma: gl.constexpr = gl.NVMMADistributedLayout(version=[2, 0], warps_per_cta=[1, 4], instr_shape=[16, 8])
     a_layout: gl.constexpr = gl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0])
     b_layout: gl.constexpr = gl.DotOperandLayout(1, mma, 4)
-    shared_layout: gl.constexpr = gl.SwizzledSharedLayout(vec=4, per_phase=1, max_phase=1, order=[1, 0])
+    # Spread Q6 gather lanes across shared-memory banks without changing the
+    # packed fields, decoded FP16 values, or FP32 accumulation order.
+    phase: gl.constexpr = 4 if KIND == "Q6_K_REPACKED" else 1
+    shared_layout: gl.constexpr = gl.SwizzledSharedLayout(vec=4, per_phase=1, max_phase=phase, order=[1, 0])
     shared = gl.allocate_shared_memory(gl.uint32, [2, 64, 32], shared_layout)
     rows = gl.program_id(0) * BM + gl.arange(0, BM, layout=gl.SliceLayout(1, a_layout))
     inner = gl.arange(0, BK, layout=gl.SliceLayout(0, a_layout))

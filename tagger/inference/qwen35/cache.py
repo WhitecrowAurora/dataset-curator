@@ -12,9 +12,19 @@ class _AttentionSlot(StaticLayer):
         self.span = capacity
 
     def update(self, key_states, value_states, *args, **kwargs):
-        indices = self.positions[:, None, None, None].expand_as(key_states)
-        self.keys.scatter_(2, indices, key_states)
-        self.values.scatter_(2, indices, value_states)
+        if (key_states.is_cuda and key_states.ndim == 4 and key_states.shape[2] == 1
+                and key_states.shape == value_states.shape
+                and key_states.dtype == value_states.dtype == self.keys.dtype == self.values.dtype
+                and key_states.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                and key_states.device == value_states.device == self.keys.device
+                and key_states.device == self.values.device == self.positions.device):
+            from .kernels.cache import scatter_pair
+
+            scatter_pair(key_states, value_states, self.keys, self.values, self.positions)
+        else:
+            indices = self.positions[:, None, None, None].expand_as(key_states)
+            self.keys.scatter_(2, indices, key_states)
+            self.values.scatter_(2, indices, value_states)
         return self.keys[:, :, :self.span], self.values[:, :, :self.span]
 
 
@@ -41,8 +51,12 @@ class SlotCache(StaticCache):
                     layer.has_previous_state[state] = True
 
     def adopt(self, source, slots, width, sizes):
+        selections = list(enumerate(slots))
+        if len(slots) > 1 and all(right == left + 1 for left, right in zip(slots, slots[1:])):
+            # Consecutive admissions share one copy per state tensor.
+            selections = [(slice(0, len(slots)), slice(slots[0], slots[-1] + 1))]
         for layer, initial in zip(self.layers, source.layers, strict=True):
-            for row, slot in enumerate(slots):
+            for row, slot in selections:
                 if isinstance(layer, _AttentionSlot):
                     layer.keys[slot, :, :width].copy_(initial.keys[row])
                     layer.values[slot, :, :width].copy_(initial.values[row])

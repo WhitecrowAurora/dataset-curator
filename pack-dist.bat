@@ -19,7 +19,7 @@ rem  Why llama.cpp is NOT included by default: it is downloaded by install.bat
 rem  (same code as the web button) and it is 743MB, of which 570MB would be
 rem  wasted -- the CUDA build is tied to the receiver's driver. Ship it only
 rem  when the target machine has no internet, or when you must pin the exact
-rem  build. runtime\llama.cpp\.download\ (the raw zips) is never copied.
+rem  build. Neither .download nor the legacy _dl download cache is copied.
 rem
 rem  What IS always included: vendor\llama-convert (~2MB, pure Python). That is
 rem  llama.cpp's convert_hf_to_gguf.py + conversion\ + gguf-py\, i.e. the script
@@ -33,7 +33,7 @@ rem  NOTE: keep this file pure ASCII. cmd.exe reads batch files with the active
 rem  code page; Chinese text here turns into mis-aligned lines and fragments of
 rem  comments get executed as commands. Chinese belongs in the docs.
 rem ===========================================================================
-setlocal EnableDelayedExpansion
+setlocal EnableExtensions DisableDelayedExpansion
 
 cd /d "%~dp0"
 set "ROOT=%CD%"
@@ -122,23 +122,25 @@ if "%WITHENV%"=="1" (
 )
 
 rem ---------------------------------------------------------------- output path
-if "%OUT%"=="" (
-    for /f "delims=" %%t in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmm"') do set "STAMP=%%t"
-    if not exist "%ROOT%\dist" mkdir "%ROOT%\dist"
-    set "OUT=%ROOT%\dist\tagger-!STAMP!.zip"
-)
+if defined OUT goto output_ready
+for /f "delims=" %%t in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmm"') do set "STAMP=%%t"
+set "OUT=%ROOT%\dist\tagger-%STAMP%.zip"
+:output_ready
 set "NAME=tagger"
 for %%F in ("%OUT%") do (
     set "OUTDIR=%%~dpF"
     set "NAME=%%~nF"
 )
-if not exist "!OUTDIR!" mkdir "!OUTDIR!"
+if not exist "%OUTDIR%" mkdir "%OUTDIR%"
 
 rem ---------------------------------------------------------------- staging
-set "TMPBASE=%TEMP%\tagger-pack-%RANDOM%%RANDOM%"
+set "STAGE_ID="
+for /f %%I in ('powershell -NoProfile -Command "[guid]::NewGuid().ToString('N')"') do set "STAGE_ID=%%I"
+if not defined STAGE_ID exit /b 1
+set "TMPBASE=%TEMP%\tagger-pack-%STAGE_ID%"
 set "STAGE=%TMPBASE%\%NAME%"
 mkdir "%STAGE%" 2>nul
-if not exist "%STAGE%" (
+if errorlevel 1 (
     echo [ERROR] cannot create staging dir %STAGE%
     exit /b 1
 )
@@ -151,38 +153,36 @@ echo.
 rem ---------------------------------------------------------------- copy
 rem robocopy returns 0-7 on success (1 just means "files copied"), 8+ is an
 rem error. Each call is checked for the 8+ case only.
-set "RC=0"
-
 robocopy "%ROOT%\tagger" "%STAGE%\tagger" /E /XD node_modules __pycache__ dist.bak .vite /XF *.pyc /NFL /NDL /NJH /NJS /NP >nul
 if errorlevel 8 goto copy_failed
+set "CLIENT_BUILD="
+for /f "delims=" %%t in ('powershell -NoProfile -Command "[DateTime]::UtcNow.ToString('yyyyMMdd.HHmmssfff', [Globalization.CultureInfo]::InvariantCulture)"') do set "CLIENT_BUILD=%%t"
+if not defined CLIENT_BUILD goto copy_failed
+> "%STAGE%\tagger\_build.txt" echo %CLIENT_BUILD% || goto copy_failed
 
-robocopy "%ROOT%\devtools" "%STAGE%\devtools" setup_embedded_env.ps1 embedded-env.md /NFL /NDL /NJH /NJS /NP >nul
-if errorlevel 8 goto copy_failed
+mkdir "%STAGE%\devtools"
+for %%F in (setup_embedded_env.ps1 embedded-env.md) do (
+    copy /y "%ROOT%\devtools\%%F" "%STAGE%\devtools\%%F" >nul || goto copy_failed
+)
 robocopy "%ROOT%\devtools\release" "%STAGE%\devtools\release" /E /XD __pycache__ /XF *.pyc /NFL /NDL /NJH /NJS /NP >nul
 if errorlevel 8 goto copy_failed
 
 rem MCP server for the receiver's own AI assistant. Pure stdlib Python, so it
 rem needs no extra wheels in install.bat -- just ship the folder.
-if exist "%ROOT%\mcp" (
-    robocopy "%ROOT%\mcp" "%STAGE%\mcp" /E /XD __pycache__ /XF *.pyc /NFL /NDL /NJH /NJS /NP >nul
-    if errorlevel 8 goto copy_failed
-)
+robocopy "%ROOT%\mcp" "%STAGE%\mcp" /E /XD __pycache__ /XF *.pyc /NFL /NDL /NJH /NJS /NP >nul
+if errorlevel 8 goto copy_failed
 
-if exist "%ROOT%\configs" (
-    robocopy "%ROOT%\configs" "%STAGE%\configs" tiers.yaml /NFL /NDL /NJH /NJS /NP >nul
-    if errorlevel 8 goto copy_failed
-    rem models.json is the receiver's OWN overlay: models they added, custom
-    rem download dirs, proxy, notes, and the gguf_quants entries written by
-    rem local quantization. Shipping ours means "upgrade once, lose all of it"
-    rem (ours is usually just {}). Ship tiers.yaml, never this file.
-    rem ui-form.json is the "last used form" memory: material paths, VRAM
-    rem knobs, concurrency. Same reasoning -- never ship ours over theirs.
-    rem nl_api.json is PLAINTEXT SECRETS: provider api keys, prices and the HF
-    rem token, written by the NL-API card on the service page. This one is not a
-    rem lost-settings problem, it is a leak -- whoever packs must never hand out
-    rem their key with the build. Anyone who really wants a pre-filled receiver
-    rem can paste it in once after install.
-    rem setup.json is also machine state; only tiers.yaml is distributed.
+rem Only the built-in tier config is distributed. Other configs contain user
+rem settings, model directories, provider keys or HF credentials.
+mkdir "%STAGE%\configs"
+copy /y "%ROOT%\configs\tiers.yaml" "%STAGE%\configs\tiers.yaml" >nul || goto copy_failed
+
+rem The fixed training tokenizer is needed before every NL job, even for remote
+rem inference. Only its vocabulary, configuration, template and provenance ship.
+set "TOKENIZER=models\text\qwen3.5-0.8b"
+mkdir "%STAGE%\%TOKENIZER%"
+for %%F in (tokenizer.json tokenizer_config.json chat_template.jinja source.json) do (
+    copy /y "%ROOT%\%TOKENIZER%\%%F" "%STAGE%\%TOKENIZER%\%%F" >nul || goto copy_failed
 )
 
 rem NL prompt presets: prompt\*.json, one file per preset. The FILE NAME is what
@@ -231,10 +231,8 @@ robocopy "%ROOT%\desktop" "%STAGE%\desktop" /E /XD bin obj .vs /XF *.user /NFL /
 if errorlevel 8 goto copy_failed
 
 if "%TESTS%"=="1" (
-    if exist "%ROOT%\tests" (
-        robocopy "%ROOT%\tests" "%STAGE%\tests" /E /XD __pycache__ /XF *.pyc /NFL /NDL /NJH /NJS /NP >nul
-        if errorlevel 8 goto copy_failed
-    )
+    robocopy "%ROOT%\tests" "%STAGE%\tests" /E /XD __pycache__ /XF *.pyc /NFL /NDL /NJH /NJS /NP >nul
+    if errorlevel 8 goto copy_failed
 )
 
 rem Built-in GGUF convert script: independent of -WithLlama, because this is
@@ -245,12 +243,13 @@ if errorlevel 8 goto copy_failed
 
 rem Initialization payload: the embeddable interpreter + pip wheel. Without
 rem these install.bat has nothing to unzip, and the receiver cannot install.
-if exist "%ROOT%\env\initialization" (
-    robocopy "%ROOT%\env\initialization" "%STAGE%\env\initialization" /E /NFL /NDL /NJH /NJS /NP >nul
-    if errorlevel 8 goto copy_failed
-) else (
-    echo  [pack] WARNING: env\initialization is missing. The receiver will not
-    echo         be able to run install.bat without a python embed zip.
+robocopy "%ROOT%\env\initialization" "%STAGE%\env\initialization" /E /NFL /NDL /NJH /NJS /NP >nul
+if errorlevel 8 goto copy_failed
+for %%F in (python-*-embed-amd64.zip pip-*.whl python-3.12.9-dev-amd64.zip) do (
+    if not exist "%STAGE%\env\initialization\%%F" (
+        echo [ERROR] Missing Windows installer input: env\initialization\%%F
+        goto payload_failed
+    )
 )
 
 if "%WITHENV%"=="1" (
@@ -263,44 +262,21 @@ rem Optional: the llama.cpp build. Off by default because install.bat normally
 rem fetches it and because the CUDA DLLs are driver-specific. .download\ holds
 rem the raw zips (~570MB of pure waste) so it is always excluded.
 if "%WITHLLAMA%"=="1" (
-    if exist "%ROOT%\runtime\llama.cpp" (
-        echo  [pack] including runtime\llama.cpp
-        robocopy "%ROOT%\runtime\llama.cpp" "%STAGE%\runtime\llama.cpp" /E /XD .download /NFL /NDL /NJH /NJS /NP >nul
-        if errorlevel 8 goto copy_failed
-    ) else (
-        echo  [pack] WARNING: -WithLlama given but runtime\llama.cpp is missing.
-        echo         Install it first:  tagger llama install
-    )
+    echo  [pack] including runtime\llama.cpp
+    robocopy "%ROOT%\runtime\llama.cpp" "%STAGE%\runtime\llama.cpp" /E /XD .download _dl /NFL /NDL /NJH /NJS /NP >nul
+    if errorlevel 8 goto copy_failed
 )
 
-for %%F in (install.bat install.sh tagger.cmd tagger.sh run-web.cmd run-web.sh) do (
-    if exist "%ROOT%\%%F" copy /y "%ROOT%\%%F" "%STAGE%\%%F" >nul
+rem Explicit per-file copies: a missing launcher or installer must not yield a successful zip.
+for %%F in (install.bat install.sh tagger.cmd tagger.sh run-web.cmd run-web.sh requirements-embedded.txt requirements-tag.txt pyproject.toml prune-env.bat pack-dist.bat pack-readme.txt agent.md) do (
+    copy /y "%ROOT%\%%F" "%STAGE%\%%F" >nul || goto copy_failed
 )
-rem agent.md is the AI-facing guide that goes with the mcp\ folder above.
-for %%F in (requirements-embedded.txt requirements-tag.txt pyproject.toml prune-env.bat pack-dist.bat pack-readme.txt agent.md) do (
-    if exist "%ROOT%\%%F" copy /y "%ROOT%\%%F" "%STAGE%\%%F" >nul
-)
-
-rem The single-file shell is the one people double-click. Prefer the freshest
-rem build over whatever copy happens to sit in the repo root.
-set "SHELL="
-if exist "%ROOT%\dist\desktop-single\Tagger.Shell.exe" set "SHELL=%ROOT%\dist\desktop-single\Tagger.Shell.exe"
-if not defined SHELL if exist "%ROOT%\Tagger.Shell.exe" set "SHELL=%ROOT%\Tagger.Shell.exe"
-if defined SHELL (
-    copy /y "!SHELL!" "%STAGE%\Tagger.Shell.exe" >nul
-) else (
-    echo  [pack] WARNING: no Tagger.Shell.exe found. Build it with:
-    echo         powershell -File desktop\build.ps1 -SingleFile
-)
-
-rem Read-me for the receiver; renamed so it sorts to the top in Explorer.
-if exist "%ROOT%\pack-readme.txt" (
-    copy /y "%ROOT%\pack-readme.txt" "%STAGE%\README-FIRST.txt" >nul
-)
+copy /y "%STAGE%\pack-readme.txt" "%STAGE%\README-FIRST.txt" >nul || goto copy_failed
 
 rem Generate worker from the same sources; relocate only the staged environment.
 set "PAYLOAD_ARGS="
 if "%WITHENV%"=="1" set "PAYLOAD_ARGS=-WithEnv"
+if "%WITHLLAMA%"=="1" set "PAYLOAD_ARGS=%PAYLOAD_ARGS% -WithLlama"
 powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\devtools\release\prepare_payload.ps1" -Stage "%STAGE%" %PAYLOAD_ARGS%
 if errorlevel 1 goto payload_failed
 
@@ -315,10 +291,6 @@ rem Explicit UTF-8 ZIP names keep Chinese prompt names portable.
 powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\devtools\release\create_archive.ps1" -Stage "%STAGE%" -OutputPath "%OUT%"
 if errorlevel 1 goto zip_failed
 
-:zipped
-for %%F in ("!OUT!") do set "ZBYTES=%%~zF"
-set /a ZMB=%ZBYTES% / 1048576
-
 echo.
 echo  [pack] top level:
 for /d %%D in ("%STAGE%\*") do echo         %%~nxD\
@@ -326,7 +298,7 @@ for %%F in ("%STAGE%\*") do echo         %%~nxF
 
 echo.
 echo  [pack] done: %OUT%
-echo  [pack] size: %ZMB% MB
+for %%F in ("%OUT%") do echo  [pack] size: %%~zF bytes
 
 if "%WITHENV%"=="0" (
     echo.
@@ -363,7 +335,7 @@ exit /b 1
 
 :payload_failed
 echo.
-echo  [ERROR] preparing the worker or portable environment failed.
+echo  [ERROR] preparing the distribution payload failed.
 call :archive_stage
 endlocal
 exit /b 1
@@ -385,11 +357,12 @@ echo.
 echo   Always included: vendor\llama-convert (GGUF convert script, ~2MB)
 echo                    prompt\ (NL prompt presets, one .json per preset)
 echo                    prompts\ (annotation rules)
+echo                    models\text\qwen3.5-0.8b (training tokenizer only)
 echo                    worker.py and worker-sources.json (generated from source)
 echo.
-echo  Always excluded: models\ work\ run\ tmp\ .pytest_cache node_modules
+echo  Always excluded: model weights, work\ run\ tmp\ .pytest_cache node_modules
 echo                   env\python\Lib\site-packages (unless pruned and -WithEnv)
-echo                   runtime\llama.cpp\.download (raw zips, 570MB)
+echo                   runtime\llama.cpp download caches ^(.download and _dl^)
 echo.
 echo  llama.cpp is normally fetched by install.bat on the receiver.
 echo  Use -WithLlama only for offline targets or to pin an exact build.

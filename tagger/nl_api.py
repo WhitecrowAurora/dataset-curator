@@ -357,7 +357,10 @@ def parse_response(provider: str, body: dict) -> tuple[str, int, int]:
     choices = body.get("choices") or []
     if not choices or not isinstance(choices, list):
         raise ValueError("响应里没有 choices")
-    message = choices[0].get("message") or {}
+    choice = choices[0]
+    message = choice.get("message") if isinstance(choice, dict) else None
+    if not isinstance(message, dict):
+        raise ValueError("响应里没有模型消息")
     content = message.get("content")
     if isinstance(content, list):
         # 少数网关（Gemini 系、部分代理）把 content 返成 parts 数组。

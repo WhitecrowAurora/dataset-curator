@@ -1126,9 +1126,11 @@ def cmd_client(args: argparse.Namespace) -> int:
     已解析的执行配置复用此入口，模型服务的准备仍由服务层负责。
     """
     from .client import run_client
+    from .center_runtime.nl_execution import ENV_LANGUAGE
 
     import os
     center_execution = os.environ.get("LULYNX_CENTER_EXECUTION")
+    guard_policy = None
     if center_execution:
         resolved = json.loads(center_execution)
         allowed = {"url", "model_name", "mode", "tag_backend", "tag_device",
@@ -1137,6 +1139,11 @@ def cmd_client(args: argparse.Namespace) -> int:
         for name, value in resolved.items():
             if name in allowed:
                 setattr(args, name, value)
+        if resolved.get("guard") is False:
+            args.no_guard = True
+        raw_guard = resolved.get("guard_policy")
+        if isinstance(raw_guard, dict):
+            guard_policy = raw_guard
 
     table = load_tier_table(args.tiers)
     ops = load_ops(table)
@@ -1144,6 +1151,7 @@ def cmd_client(args: argparse.Namespace) -> int:
     from .center_runtime.annotation import ENV_KEY, apply as apply_annotation
     ops = apply_annotation(ops, os.environ.get(ENV_KEY))
     mode = os.environ.get("FOXLABEL_PARTS") or args.mode or ops.output_spec().mode
+    args.nl_language = os.environ.get(ENV_LANGUAGE, "") if mode == "nl" else ""
     hook = _make_progress_writer(args.progress_file, mode if mode in ("tag", "nl") else "both") if args.progress_file else None
     # 重试轮数缺省取配置（output.retry_failed_rounds）；命令行显式给了就用它。
     budget = getattr(args, "retry_budget", None)
@@ -1152,7 +1160,8 @@ def cmd_client(args: argparse.Namespace) -> int:
     try:
         return run_client(args, ops, table, on_progress=hook,
                           only_failed=bool(getattr(args, "only_failed", False)),
-                          retry_budget=int(budget or 0))
+                          retry_budget=int(budget or 0),
+                          guard_policy=guard_policy)
     finally:
         if hook:
             hook.finish()
@@ -2353,13 +2362,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp_client.add_argument("--failures", default=None,
                            help="失败明细 jsonl，默认 <out-dir>/failures.jsonl")
     sp_client.add_argument("--only-failed", action="store_true", dest="only_failed",
-                           help="只重打 failures.jsonl 里的图（不是整片重跑）。"
-                                "仍失败则按 output.retry_failed_rounds 剔除出分母")
+                           help="只处理失败账中尚未解决的图和分项")
     sp_client.add_argument("--retry-budget", type=int, default=None, dest="retry_budget",
                            help="--only-failed 时允许重试几轮；0=不剔除，失败仍记账。"
                                 "不传则用 output.retry_failed_rounds（默认 2）")
     sp_client.add_argument("--max-failures", type=int, default=3, dest="max_failures",
-                           help="同一 id 累计失败多少次后不再尝试（跨运行累计，0=不限制）")
+                           help="单图分项的模型输出有效失败累计上限（跨运行累计，0=不自动排除）")
     sp_client.add_argument("--no-guard", action="store_true", dest="no_guard",
                            help="关闭资源守护（不建议：这是唯一能防跑坏卡的一层）")
     sp_client.add_argument("--variant", default="",

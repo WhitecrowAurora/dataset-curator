@@ -28,3 +28,11 @@ h:\tagger\desktop\Tagger.Shell\obj\Release\net8.0-windows\refint\Tagger.Shell.dl
 h:\tagger\desktop\Tagger.Shell\obj\Release\net8.0-windows\Tagger.Shell.pdb
 h:\tagger\desktop\Tagger.Shell\obj\Release\net8.0-windows\Tagger.Shell.genruntimeconfig.cache
 h:\tagger\desktop\Tagger.Shell\obj\Release\net8.0-windows\ref\Tagger.Shell.dll
+D:\tagger-validation\center-followup-20261126\shell\runtimes\win-x86\native\WebView2Loader.dll
+D:\tagger-validation\center-followup-20261126\shell\runtimes\win-x64\native\WebView2Loader.dll
+D:\tagger-validation\center-followup-20261126\shell\runtimes\win-arm64\native\WebView2Loader.dll
+D:\tagger-validation\center-followup-20261126\shell\Tagger.Shell.exe
+D:\tagger-validation\center-followup-20261126\shell\Tagger.Shell.deps.json
+D:\tagger-validation\center-followup-20261126\shell\Tagger.Shell.runtimeconfig.json
+D:\tagger-validation\center-followup-20261126\shell\Tagger.Shell.dll
+D:\tagger-validation\center-followup-20261126\shell\Tagger.Shell.pdb

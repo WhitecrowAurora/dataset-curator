@@ -1,9 +1,12 @@
 """复用调度身份的分块接收接口，不创建用户或领取租约。"""
+import errno
 import json
+import sqlite3
 from contextlib import contextmanager
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .blobs import BlobError, MAX_CHUNK
+from .cache import upload_owner
 
 
 def _identity(handler, dispatch, c):
@@ -88,10 +91,29 @@ def handle(handler, dispatch, method, writable):
                     pkg = dispatch._row(c, 'SELECT sha256 FROM packages WHERE repo=? AND id=?', (lease['repo'], lease['pkg']))
                     out = snapshot(c, lease['repo'], lease['pkg'], pkg['sha256'])
                 elif method == 'POST' and path == '/api/blob/reconcile':
-                    handler._read_json()
-                    with handler.store._write_lock, dispatch._Tx(c):
-                        lease, device = _identity(handler, dispatch, c)
-                        out = accept(handler.store, dispatch, c, lease, device)
+                    body = handler._read_json()
+                    if not isinstance(body, dict) or body.get('artist_policy', 'pause') not in ('pause', 'ignore', 'force'):
+                        raise ValueError('画师冲突处理方式不正确')
+                    from annotation.review import ReviewRequired
+                    policy = body.get('artist_policy', 'pause')
+                    with handler.store._write_lock:
+                        try:
+                            with dispatch._Tx(c):
+                                lease, device = _identity(handler, dispatch, c)
+                                if policy != 'pause' and (lease['kind'] != 'active' or lease['status'] != 'open'):
+                                    raise dispatch.LeaseError('该画师处理仅适用于当前执行租约')
+                                out = accept(handler.store, dispatch, c, lease, device, artist_policy=policy)
+                                if policy == 'pause':
+                                    c.execute("UPDATE lease_artist_reviews SET status='cleared' WHERE lease_id=?", (lease['lease_id'],))
+                                else:
+                                    c.execute("INSERT INTO lease_artist_reviews VALUES(?,?,?) ON CONFLICT(lease_id)"
+                                              " DO UPDATE SET status=excluded.status", (lease['lease_id'], policy, json.dumps(
+                                                  out['report'].get('artist_reinject', {}), ensure_ascii=False)))
+                        except ReviewRequired as exc:
+                            with dispatch._Tx(c):
+                                c.execute('INSERT OR REPLACE INTO lease_artist_reviews VALUES(?,?,?)',
+                                          (lease['lease_id'], 'pending', json.dumps(exc.report['artist_reinject'], ensure_ascii=False)))
+                            raise
                 else:
                     raise ValueError('请求方法不正确')
             finally:
@@ -99,7 +121,7 @@ def handle(handler, dispatch, method, writable):
         elif method == "GET" and path == "/api/blob/auth":
             out = {"required": True, "identity": "fox-worker"}
         elif method == "GET" and path == "/api/blob/have":
-            have, bad = svc.blobs.have((q.get("sha") or [""])[0].split(","))
+            have, bad = svc.cache.have(upload_owner(lease, device), (q.get("sha") or [""])[0].split(","))
             out = {"have": have, "bad": bad}
         elif method == "POST" and path == "/api/blob/chunk":
             lengths = handler.headers.get_all("Content-Length") or []
@@ -111,7 +133,7 @@ def handle(handler, dispatch, method, writable):
             data = handler.rfile.read(length)
             if len(data) != length:
                 raise ValueError("块正文不完整")
-            out = {"new": svc.blobs.put_chunk((q.get("sha") or [""])[0], data), "bytes": length}
+            out = {"new": svc.cache.put_chunk(upload_owner(lease, device), (q.get("sha") or [""])[0], data), "bytes": length}
         elif method == "POST" and path == "/api/blob/commit":
             body = handler._read_json(limit=1 << 20, strict=True)
             if not isinstance(body, dict):
@@ -145,6 +167,10 @@ def handle(handler, dispatch, method, writable):
         handler._json(400, {"error": str(e),
                            **({'report': e.report} if getattr(e, 'report', None) else {})})
     except Exception as e:
-        handler._note("delivery", 503, type(e).__name__)
-        handler._json(503, {"error": "产物发布失败，请检查目标目录或 HF 权限；本机产物保留"})
+        full = (isinstance(e, OSError) and e.errno in (errno.ENOSPC, errno.EDQUOT)
+                or isinstance(e, sqlite3.Error) and getattr(e, 'sqlite_errorcode', None) == sqlite3.SQLITE_FULL)
+        handler._note("delivery", 503, f"{path} {type(e).__name__}"
+                      f" errno={getattr(e, 'errno', None)} sqlite={getattr(e, 'sqlite_errorcode', None)}")
+        handler._json(503, {"error": "中心存储空间不足，暂时无法接收或登记产物；本机产物保留，请稍后重试"
+                           if full else "中心回传处理失败；本机产物保留，请稍后重试或联系管理员检查中心日志"})
     return True

@@ -13,6 +13,7 @@ lulynx 打标器 —— 安装与调度中心
    Windows 10/11 64 位；壳子需要 Edge WebView2 运行时。
    自包含版无需单独安装 .NET；依赖框架版需要 .NET 8+ Desktop Runtime。
    Linux 使用 install.sh 和 run-web.sh；桌面 exe 只适用于 Windows。
+4. 打 NL 所需的 Qwen3.5-0.8B 训练文本 tokenizer 已随包提供。推理模型权重按需在「模型管理」下载。
 
 调度中心自动化
 --------------
@@ -44,8 +45,8 @@ Linux 宿主崩溃后的进程自动回收尚未验收。
 升级
 ----
 关闭旧客户端，将新版程序文件覆盖到原目录。发布包不带 configs/models.json、
-configs/ui-form.json、configs/nl_api.json、configs/setup.json、work、models 或运行凭据，
-保留本机原有目录与设置。内置 tiers.yaml、提示词预设会随版本更新，自行修改过的
+configs/ui-form.json、configs/nl_api.json、configs/setup.json、work、模型权重或运行凭据，
+保留本机原有目录与设置。内置 tokenizer、tiers.yaml、提示词预设会随版本更新，自行修改过的
 预设请先备份。不要把旧目录的模型和工作目录覆盖成空目录。
 
 独立 worker（无需安装完整 WebUI）
@@ -112,7 +113,7 @@ Anime-2024Dru768-8M 的 src_shard 是旧来源包，系统用实际分包画师�
 清单补充定位，不会把旧源包名当成当前下载包。无法唯一定位的记录保留在未定位。
 
 下载后点「查看结果」，原图、TAG、NL 并排显示，可标记通过、保存修改或重做。
-修改后的训练文本仍检查 512 token 硬上限，需要准备 Qwen3.5-0.8B tokenizer。
+修改后的训练文本使用随包的 Qwen3.5-0.8B tokenizer 检查 512 token 硬上限。
 核验状态和修改持久保存在 work/result-review，重启后选择已有核验任务继续。
 下载中断的文件可续传，再点下载即可。核验记录可导出 JSONL，包含原文和修改；
 不会自动回写中心结果或重新运行模型。升级时保留原 work／run／models／configs。

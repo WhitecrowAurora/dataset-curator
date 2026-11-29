@@ -49,7 +49,7 @@ function inferenceCount(b: JobStatsBucket) {
   return b.done_first + b.done_retry + b.failed
 }
 
-export function Stats() {
+export function Stats({ embedded = false }: { embedded?: boolean }) {
   const [jobs, setJobs] = useState<Snapshot[]>([])
   const [jobId, setJobId] = useState(() => localStorage.getItem(LAST_JOB_KEY) ?? '')
   const [bucket, setBucket] = useState(
@@ -196,43 +196,52 @@ export function Stats() {
   const avgScore = t && t.score_n > 0 ? t.score_sum / t.score_n : null
   const status = STATUS[stats?.status ?? 'pending'] ?? STATUS.pending
 
+  const statsSelect = (
+    <div className="flex items-center gap-2">
+      <select
+        className="lx-select max-w-[360px]"
+        value={jobId}
+        onChange={(e) => setJobId(e.target.value)}
+        aria-label="选择任务"
+      >
+        {jobs.length === 0 && <option value="">（还没有任务）</option>}
+        {jobs.map((j) => {
+          const st = STATUS[j.status] ?? STATUS.pending
+          return (
+            <option key={j.id} value={j.id}>
+              {fmtClock(j.created)} · {st.label} · {j.counts.done}/{j.counts.total} · {j.id}
+            </option>
+          )
+        })}
+      </select>
+      <button
+        type="button"
+        className="lx-btn-ghost-icon shrink-0"
+        onClick={() => void loadJobs()}
+        disabled={loadingJobs}
+        title="刷新任务列表"
+      >
+        <RefreshCw size={14} className={loadingJobs ? 'animate-spin' : ''} />
+      </button>
+    </div>
+  )
+
   return (
-    <div className="mx-auto lx-page-enter flex max-w-6xl flex-col gap-3.5">
-      <PageHeader
-        icon={<ChartSpline size={17} />}
-        eyebrow="质检趋势"
-        title="统计"
-        badges={stats && <StatusChip tone={status.tone}>{status.label}</StatusChip>}
-        actions={
-          <div className="flex items-center gap-2">
-            <select
-              className="lx-select max-w-[360px]"
-              value={jobId}
-              onChange={(e) => setJobId(e.target.value)}
-              aria-label="选择任务"
-            >
-              {jobs.length === 0 && <option value="">（还没有任务）</option>}
-              {jobs.map((j) => {
-                const st = STATUS[j.status] ?? STATUS.pending
-                return (
-                  <option key={j.id} value={j.id}>
-                    {fmtClock(j.created)} · {st.label} · {j.counts.done}/{j.counts.total} · {j.id}
-                  </option>
-                )
-              })}
-            </select>
-            <button
-              type="button"
-              className="lx-btn-ghost-icon shrink-0"
-              onClick={() => void loadJobs()}
-              disabled={loadingJobs}
-              title="刷新任务列表"
-            >
-              <RefreshCw size={14} className={loadingJobs ? 'animate-spin' : ''} />
-            </button>
-          </div>
-        }
-      />
+    <div className={embedded ? 'flex flex-col gap-3.5' : 'mx-auto lx-page-enter flex max-w-6xl flex-col gap-3.5'}>
+      {embedded ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>{stats && <StatusChip tone={status.tone}>{status.label}</StatusChip>}</div>
+          {statsSelect}
+        </div>
+      ) : (
+        <PageHeader
+          icon={<ChartSpline size={17} />}
+          eyebrow="质检趋势"
+          title="统计"
+          badges={stats && <StatusChip tone={status.tone}>{status.label}</StatusChip>}
+          actions={statsSelect}
+        />
+      )}
 
       {error && <ErrorBox error={error} title="统计读取失败" />}
 

@@ -44,7 +44,7 @@ const KIND_LABEL: Record<TagFileRow['kind'], string> = {
   other: 'json',
 }
 
-export function TagManage() {
+export function TagManage({ embedded = false }: { embedded?: boolean }) {
   const [dir, setDir] = useState('')
   const [recursive, setRecursive] = useState(true)
   const [scan, setScan] = useState<TagScanResult | null>(null)
@@ -262,28 +262,34 @@ export function TagManage() {
 
   const tone: StatusTone = report ? (report.bad_files.length ? 'warning' : 'success') : 'neutral'
 
+  const mergeAction = (
+    <button
+      type="button"
+      className="lx-btn-primary lx-launch-glow inline-flex items-center gap-1.5"
+      disabled={!selected.size || busy}
+      onClick={() => void doMerge()}
+    >
+      <Merge size={14} />
+      {busy ? '处理中…' : `合并 ${selected.size} 个文件`}
+    </button>
+  )
+
   return (
-    <div className="flex flex-col gap-4">
-      <PageHeader
-        icon={<Merge size={17} />}
-        eyebrow="打标管理"
-        title="数据合并"
-        actions={
-          <button
-            type="button"
-            className="lx-btn-primary lx-launch-glow inline-flex items-center gap-1.5"
-            disabled={!selected.size || busy}
-            onClick={() => void doMerge()}
-          >
-            <Merge size={14} />
-            {busy ? '处理中…' : `合并 ${selected.size} 个文件`}
-          </button>
-        }
-      />
+    <div className={embedded ? 'flex flex-col gap-3.5' : 'mx-auto lx-page-enter flex max-w-6xl flex-col gap-3.5'}>
+      {embedded ? (
+        <div className="flex items-center justify-end gap-2">{mergeAction}</div>
+      ) : (
+        <PageHeader
+          icon={<Merge size={17} />}
+          eyebrow="打标管理"
+          title="数据合并"
+          actions={mergeAction}
+        />
+      )}
 
       {error && <ErrorBox error={error} />}
 
-      <div className="grid gap-3.5 lg:grid-cols-[1.15fr_1fr]">
+      <div className="grid gap-3.5 lg:grid-cols-[minmax(0,1.1fr)_minmax(420px,1fr)]">
         <SectionPanel
           title="输入"
           trailing={

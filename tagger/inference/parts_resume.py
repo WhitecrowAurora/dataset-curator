@@ -40,14 +40,14 @@ class CompletedParts:
                 self.views[key] = _view(client, part)
             return self.views[key]
 
-    def process(self, client, task, data, reader, *, force=False):
-        available = {} if force else {p: index[task.image_id][0] for p, index in self.parts.items() if task.image_id in index}
-        if not available:
+    def process(self, client, task, data, reader, *, parts):
+        if len(parts) == 2:
             return client.process(task, data, reader)
-        part = 'nl' if 'tag' in available else 'tag'
+        part, = parts
         view = self.view(client, part)
-        if part == 'nl':
-            task = replace(task, training_tags=tuple(available['tag'].get('tags', [])))
+        if part == 'nl' and task.image_id in self.parts['tag']:
+            tag = self.parts['tag'][task.image_id][0]
+            task = replace(task, training_tags=tuple(tag.get('tags', [])))
         return view.process(task, data, reader)
 
 

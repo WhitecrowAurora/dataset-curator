@@ -142,6 +142,7 @@ export type JobSpec = {
   artist_inject_tags: boolean
   /** 画师对照表：单 parquet / 分片目录 / hf://datasets/<repo>/<文件或目录>；空 = 跟配置 */
   artist_table?: string
+  artist_force?: boolean
   layout: 'flat' | 'mirror'
   seq_width: number
   // 封包
@@ -220,7 +221,9 @@ export type OutputProgress = {
   eta_s: number | null
 }
 
+export type LiveDuty = { requested: number; effective: number; slept_s?: number | null; level: string; at?: number }
 export type Snapshot = {
+  live_duty?: LiveDuty | null
   id: string
   status: JobStatus
   phase: JobPhase
@@ -1299,6 +1302,7 @@ export type ModelCatalog = {
   vlm: VlmModelEntry[]
   tag: TagModelEntry[]
   review?: ReviewModelEntry[]
+  torii?: ReviewModelEntry
   /** 配置侧的原始条目：用来显示"配置里有、现在被隐藏了" */
   base_vlm: VlmModelEntry[]
   base_tag: TagModelEntry[]
@@ -1512,6 +1516,7 @@ export type DepGroup = {
   kind?: string
   /** kind === 'extra' 时对应的 extra 名（install-extra 的参数） */
   extra?: string
+  needs_python_dev?: boolean
   title: string
   hint: string
   items: DepItem[]
@@ -1698,6 +1703,9 @@ export type PoolParts = {
 /** 只读看板。ok=false 时 reason 说人话，其余字段可能没有。 */
 export type CenterBoard = {
   ok: boolean
+  /** 通信暂时失败时保留的历史快照，不可据此执行租约操作。 */
+  stale?: boolean
+  last_updated_ago?: number
   reason?: string
   status?: string
   tier?: string
@@ -1757,14 +1765,16 @@ export type CenterExecution = {
 }
 
 export type CenterOptions = {
-  devices: { value: string; physical_index: number; name: string; vram_gb: number }[]
+  devices: { value: string; physical_index: number; name: string; vram_gb: number; compute_cap?: [number, number] | null }[]
   engines: string[]
-  engine_status?: Record<string, { available: boolean; reason: string }>
+  engine_status?: Record<string, { available: boolean; reason: string; installable?: boolean }>
   tag_models: { backend: string; ready: boolean; repo: string }[]
   nl_models: { key: string; title?: string; configured_path?: string; ready: boolean; raw_ready: boolean; gguf_quants?: Record<string, string> }[]
 }
 
 export type CenterConfig = CenterExecution & {
+  artist_conflict_policy?: 'force' | 'pause' | 'ignore'
+  ignore_artist_conflicts?: boolean
   auto_start_on_connect: boolean
   auto_upload: boolean
   server: string
@@ -1793,6 +1803,8 @@ export type CenterConfig = CenterExecution & {
   download_conns: number
   /** 每片开工前测速选最快的 CDN 边缘 IP（v4/v6 都测） */
   cdn_probe: boolean
+  guard: boolean
+  guard_policy: Record<string, number>
 }
 
 export type CenterIdentity = {
@@ -1803,11 +1815,29 @@ export type CenterIdentity = {
   beat_interval?: number
 }
 
+export type CenterLeaderboard = {
+  repositories: { repo: string; entries: { user_id: string; packages: number; rate_per_s?: number | null }[] }[]
+}
+
+export type CenterConnection = {
+  status: string; label: string; tone: 'success' | 'neutral' | 'warning' | 'danger'
+  last_success_ago: number | null; waiting_seconds: number; failures: number
+  next_in: number | null; in_flight: boolean; error: string
+}
+
+type ArtistConflictReport = {
+  source: string; review_count: number; image_ids?: string[]; image_count?: number
+  review_samples: { image_id: string; part: string; artists: string[]; existing_prefix: string; reason: string }[]
+}
+
 export type CenterState = {
+  client_version?: string
+  totals?: { successful: number; skipped: number; failed: number }
+  live_duty?: LiveDuty | null
+  connection?: CenterConnection | null
   watchdog?: { on: boolean; wanted: boolean; restarts: number; next_in: number | null }
   delivery?: { lease_id: string; repo: string; package: string; status: string; error: string;
-    report?: { artist_reinject?: { source: string; review_count: number;
-      review_samples: { image_id: string; part: string; artists: string[]; existing_prefix: string; reason: string }[] } } } | null
+    report?: { artist_reinject?: ArtistConflictReport; partial_registered?: boolean } } | null
   heartbeat?: { sampled_at: number; leases: Record<string, { last_success_ago: number | null; next_in: number | null; running: boolean; in_flight: boolean; error: string }> }
   release?: { running: boolean; message: string; error: string; lease_id: string } | null
   log_path?: string
@@ -1822,6 +1852,7 @@ export type CenterState = {
     hosting_mode: string
     resolved: Partial<CenterConfig>
     managed: null | { status: string; error: string; session_id: string; last_seq: number;
+      connection?: CenterConnection;
       start_pending?: boolean; start_intent?: string;
       waiting_reason?: string;
       automation?: { desired?: string; pause_reason?: string; dispatch?: {running: boolean; changed_at: number; changed_by: string}; parallel?: Record<string,{value: number; source: string; warning?: string}>; pending_results?: {pkg: string; repo: string; parts: string[]}[]; limit?: {completed: number; max_packages: number}; workspace?: { ws_id: string; name: string } | null };
@@ -1847,9 +1878,8 @@ export type CenterState = {
 export type CenterHistory = {
   running: boolean; status: string; message: string; blocked_reason?: string
   items: { id: string; repo: string; package: string; source: string; out_dir: string;
-    files: string[]; status: string; local_status: string; automatic?: boolean; report?: { expected?: number; error?: string; registered_parts?: string[];
-      artist_reinject?: { source: string; origin?: 'center'; review_count: number; changed_tag: number; changed_nl: number;
-        review_samples: { image_id: string; part: string; artists: string[]; existing_prefix: string; reason: string }[] };
+    files: string[]; status: string; local_status: string; remote_status?: string; automatic?: boolean; report?: { expected?: number; error?: string; registered_parts?: string[];
+      artist_reinject?: ArtistConflictReport & { origin?: 'center'; changed_tag: number; changed_nl: number };
       complete_parts: string[]; conflicts: string[];
       parts: Record<string, { success: number; excluded: number; failed: number; missing: number }> } }[]
   unlinked: { name: string; path: string; reason?: string }[]
@@ -1858,13 +1888,15 @@ export type CenterHistory = {
 /**
  * 顶栏那盏灯的输入。
  *
- * `linked` 只看本地身份文件：存过就一直为真，总机关了也一样——所以不能用它
- * 点灯。灯看 `online`，那是"此刻真的连得上"，由后端发一次短超时的只读请求判定。
+ * `linked` 只看本地身份文件。显示使用 connection 的分级状态，托管时复用轮询，
+ * 未托管时观察只读请求；online 仅保留给旧调用方，不代表任务是否在执行。
  */
 export type CenterBrief = {
+  artist_review?: { lease_id: string; package: string; available: boolean; message: string; review: ArtistConflictReport } | null
+  connection?: CenterConnection | null
   /** 配过身份（登录过）。不代表现在连得上。 */
   linked: boolean
-  /** 此刻连得上调度中心。未登录恒为 false */
+  /** 最近通信正常。未登录恒为 false */
   online: boolean
   running: boolean
   user_id: string
@@ -2518,6 +2550,11 @@ export const api = {
 
   models: () => json<ModelCatalog>('/api/models'),
 
+  trainingTokenizer: () => json<{ tokenizer: { ready: boolean; error?: string } }>(
+    '/api/conflicts/learning/text-encoding'),
+  prepareTrainingTokenizer: () => json<{ path: string }>(
+    '/api/conflicts/learning/text-encoding/prepare', { method: 'POST' }),
+
   saveModels: (payload: { vlm: VlmModelEntry[]; tag: TagModelEntry[] }) =>
     json<ModelCatalog>('/api/models', { method: 'PUT', body: JSON.stringify(payload) }),
 
@@ -2741,6 +2778,8 @@ export const api = {
   // ---- 调度中心
   center: () => json<CenterState>('/api/center'),
   centerHistory: () => json<CenterHistory>('/api/center/history'),
+  liveDuty: (value: number, job?: string) => json<{requested: number}>(job ? `/api/jobs/${encodeURIComponent(job)}/duty` : '/api/center/duty', {method: 'PUT', body: JSON.stringify({duty_cycle: value})}),
+  centerArtistReview: (lease_id: string, policy: 'ignore' | 'force') => json<{accepted: boolean}>('/api/center/artist-review', { method: 'POST', body: JSON.stringify({lease_id, policy}) }),
   centerHistoryDiscover: () => json<CenterHistory>('/api/center/history/discover', { method: 'POST' }),
   centerHistoryDirectory: (path: string) => json<CenterHistory>('/api/center/history/directories', { method: 'POST', body: JSON.stringify({ path }) }),
   centerHistoryCheck: (options: { reinject?: 'missing' | 'force'; candidate_id?: string } = {}) => json<CenterHistory>('/api/center/history/check', { method: 'POST', body: JSON.stringify(options) }),
@@ -2749,6 +2788,8 @@ export const api = {
   centerHistoryRemove: (id: string) => json<CenterHistory>(`/api/center/history/bindings/${id}`, { method: 'DELETE' }),
   centerOptions: () => json<CenterOptions>('/api/center/options'),
   centerWorkspace: (offset = 0) => json<CenterWorkspacePage>(`/api/center/workspace?offset=${offset}`),
+  centerLeaderboard: (signal: AbortSignal) =>
+    json<CenterLeaderboard>('/api/center/leaderboard', { signal, cache: 'no-store' }),
   centerReserve: (items: { repo: string; id: string }[]) => json<{ ok: boolean }>('/api/center/reserve', { method: 'POST', body: JSON.stringify({ items }) }),
   centerOffline: () => json<CenterOfflineState>('/api/center/offline'),
   centerDispatchPlans: () => json<CenterDispatchPlanState>('/api/center/dispatch-plans'),
@@ -2781,6 +2822,8 @@ export const api = {
     hf_token?: string
     remember_hf?: boolean
     auto_upload?: boolean
+    ignore_artist_conflicts?: boolean
+    artist_conflict_policy?: CenterConfig['artist_conflict_policy']
     auto_start_on_connect?: boolean
     tag_url?: string
     mode?: string
@@ -2795,6 +2838,8 @@ export const api = {
     max_packages?: number
     download_conns?: number
     cdn_probe?: boolean
+    guard?: boolean
+    guard_policy?: Record<string, number>
   }) => json<CenterState>('/api/center/start', { method: 'POST', body: JSON.stringify(payload) }),
   centerStop: () => json<CenterState>('/api/center/stop', { method: 'POST' }),
   centerRelease: (lease_id: string, kind: string) => json<CenterState>('/api/center/release', { method: 'POST', body: JSON.stringify({ lease_id, kind }) }),

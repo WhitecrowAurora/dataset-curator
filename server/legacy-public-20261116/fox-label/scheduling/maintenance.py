@@ -20,5 +20,10 @@ def start(store, dispatch):
                     logging.exception('回收过期在线租约失败')
                 finally:
                     c.close()
+            try:
+                from nl_language.statistics import backfill_batch
+                backfill_batch(store)
+            except Exception:
+                logging.exception('回填 NL 语言统计失败')
     threading.Thread(target=run, daemon=True, name='lease-maintenance').start()
     return stop

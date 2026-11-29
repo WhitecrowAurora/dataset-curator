@@ -9,13 +9,20 @@ from . import uploads, conflicts
 
 
 def ensure_schema(c):
+    c.execute("CREATE TABLE IF NOT EXISTS lease_artist_reviews (lease_id TEXT PRIMARY KEY,"
+              "status TEXT NOT NULL, report TEXT NOT NULL)")
     c.execute("CREATE TABLE IF NOT EXISTS package_artifacts (repo TEXT NOT NULL,pkg TEXT NOT NULL,"
               "source_sha256 TEXT NOT NULL,ids_sha256 TEXT NOT NULL,expected_json TEXT NOT NULL,"
               "rows_json TEXT NOT NULL,report_json TEXT NOT NULL,updated_at REAL NOT NULL,"
               "PRIMARY KEY(repo,pkg,source_sha256))")
+    # 调度只读摘要；从同一行几十 MB 正文之后取 report_json 也会遍历溢出页。
+    c.execute("CREATE INDEX IF NOT EXISTS idx_artifact_report ON package_artifacts"
+              "(repo,pkg,source_sha256,report_json)")
     from source_catalog.store import ensure_schema as ensure_sources
     ensure_sources(c)
     conflicts.ensure_schema(c)
+    from nl_language.store import ensure_schema as ensure_languages
+    ensure_languages(c)
 
 
 def snapshot(c, repo, pkg, sha):
@@ -32,13 +39,17 @@ def snapshot(c, repo, pkg, sha):
                              for r in conflicts.records(c, repo, pkg, sha) if r['state'] != 'pending']}
 
 
-def merge(c, repo, pkg, sha, expected, rows, submitted_at=None, *, artist_normalized=False, annotation=None):
+def merge(c, repo, pkg, sha, expected, rows, submitted_at=None, *, artist_normalized=False, annotation=None, artist_policy='pause'):
     import time
     from source_catalog.revalidation import expected as authority, decorate
     expected, source = authority(c, repo, pkg, sha, expected)
+    artist_review = {}
+    if artist_policy not in ('pause', 'ignore', 'force'):
+        raise ValueError('画师冲突处理方式不正确')
     if not artist_normalized:
         from annotation.maintenance import cached
-        rows = cached(c, repo, pkg, sha, rows, annotation=annotation)
+        rows = cached(c, repo, pkg, sha, rows, annotation=annotation,
+                      artist_policy=artist_policy, review_report=artist_review)
     old = c.execute("SELECT * FROM package_artifacts WHERE repo=? AND pkg=? AND source_sha256=?",
                     (repo, pkg, sha)).fetchone()
     old_rows = json.loads(old['rows_json']) if old else []
@@ -70,7 +81,8 @@ def merge(c, repo, pkg, sha, expected, rows, submitted_at=None, *, artist_normal
                         c.execute('INSERT OR IGNORE INTO artifact_conflicts VALUES(?,?,?,?,?,?,?,NULL,?,?)',
                                   (repo, pkg, sha, iid, part, json.dumps([value]), 'pending', '', time.time()))
     known = set(expected)
-    pending = [r for r in conflicts.records(c, repo, pkg, sha) if r['state'] == 'pending' and r['image_id'] in known]
+    evidence = conflicts.records(c, repo, pkg, sha)
+    pending = [r for r in evidence if r['state'] == 'pending' and r['image_id'] in known]
     rejection = c.execute('SELECT rows_json FROM source_rejections WHERE repo=? AND pkg=? AND source_sha256=?', (repo, pkg, sha)).fetchone()
     foreign = json.loads(rejection[0]) if rejection else []
     problems = [r['image_id'] + ': ' + r['part'] + ' 内容冲突' for r in pending]
@@ -81,30 +93,70 @@ def merge(c, repo, pkg, sha, expected, rows, submitted_at=None, *, artist_normal
     current['complete_parts'] = [p for p in current['complete_parts'] if p not in blocked]
     current['ok'] = len(current['complete_parts']) == 2
     decorate(current, source)
+    from annotation.review import current_issues
+    previous = json.loads(old['report_json']) if old else {}
+    current['artist_issues'] = current_issues(previous, artist_review)
+    current['artist_checks'] = dict(previous.get('artist_checks') or {})
+    current['artist_checks'].update({p: artist_review['reviewed_at'] for p in artist_review.get('parts', [])})
+    if artist_review:
+        current['artist_reinject'] = artist_review
     encoded = json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
+    updated_at = time.time()
     c.execute("INSERT INTO package_artifacts VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(repo,pkg,source_sha256)"
               " DO UPDATE SET ids_sha256=excluded.ids_sha256,expected_json=excluded.expected_json,"
               " rows_json=excluded.rows_json,report_json=excluded.report_json,updated_at=excluded.updated_at",
               (repo, pkg, sha, current["ids_sha256"], json.dumps(expected), encoded,
-               json.dumps(current, ensure_ascii=False), time.time()))
+               json.dumps(current, ensure_ascii=False), updated_at))
+    from nl_language.statistics import pending_ids, replace_snapshot
+    replace_snapshot(c, repo, pkg, sha, expected, normalized,
+                     pending_ids([r['image_id'] for r in pending if r['part'] == 'nl'], current), updated_at)
+    # 补传冲突或管理员重做会撤回已完成侧；仅等待源清单不等于产物缺失。
+    complete = current.get('provisional_complete_parts', current['complete_parts'])
+    # 旧版允许仅申报完成而不上传正文；首次补传另一侧不能凭缺少快照撤回它。
+    observed = {part for row in [*old_rows, *incoming] for part in ('tag', 'nl')
+                if row.get(part) or part in (row.get('outcomes') or {})}
+    observed.update(blocked)
+    observed.update(r['part'] for r in evidence if r['image_id'] in known)
+    changed = False
+    for part in ('tag', 'nl'):
+        if part in observed and part not in complete:
+            changed |= c.execute(
+                f"UPDATE packages SET {part}_status='',{part}_by=NULL WHERE repo=? AND id=?"
+                f" AND sha256=? AND {part}_status='done'", (repo, pkg, sha)).rowcount > 0
+    if changed:
+        from scheduling.leases import refresh
+        refresh(c, repo, pkg)
     return current
 
 
-def accept(store, dispatch, c, lease, device):
+def accept(store, dispatch, c, lease, device, *, artist_policy='pause'):
     from scheduling.lifetime import expired
     if expired(lease):
         raise dispatch.LeaseError('租约已连续 48 小时未上报而过期，请重新领取后续做')
     with store.delivery.connect() as d:
         files = d.execute("SELECT * FROM files WHERE lease_id=?", (lease["lease_id"],)).fetchall()
+        is_archived = d.execute('SELECT 1 FROM file_archives a JOIN files f ON f.name=a.name AND f.sha256=a.sha256'
+                                ' WHERE f.lease_id=? LIMIT 1', (lease['lease_id'],)).fetchone()
+    if lease['status'] == 'done' and is_archived:
+        saved = c.execute('SELECT a.report_json FROM package_artifacts a JOIN packages p ON'
+                          ' p.repo=a.repo AND p.id=a.pkg AND p.sha256=a.source_sha256 WHERE p.repo=? AND p.id=?',
+                          (lease['repo'], lease['pkg'])).fetchone()
+        if saved:
+            return dict(ok=True, replay=True, storage_status='archived', report=json.loads(saved['report_json']))
     proof_file = next((r for r in files if Path(r["name"]).name == 'proof.json'), None)
     if not proof_file:
         raise ValueError("尚未回传逐图检查报告")
     proof = json.loads(uploads.local_file(store.delivery, proof_file).read_text(encoding="utf-8"))
     rows = list(read_rows([uploads.local_file(store.delivery, r) for r in files if r['name'].endswith('.jsonl')]))
-    return accept_rows(dispatch, c, lease, proof, rows)
+    result = accept_rows(dispatch, c, lease, proof, rows, artist_policy=artist_policy)
+    if artist_policy != 'pause':
+        store.event(c, 'artist_review', lease['repo'], lease['pkg'], device['user_id'],
+                    json.dumps(dict(policy=artist_policy, lease_id=lease['lease_id'],
+                                    review=result['report'].get('artist_reinject', {})), ensure_ascii=False))
+    return result
 
 
-def accept_rows(dispatch, c, lease, proof, rows):
+def accept_rows(dispatch, c, lease, proof, rows, *, artist_policy='pause'):
     """普通回传与管理员离线导入使用相同的源校验、分项过滤和归并。"""
     from scheduling.lifetime import expired
     if expired(lease):
@@ -130,11 +182,17 @@ def accept_rows(dispatch, c, lease, proof, rows):
                          **({"outcomes": {k: {"status": "excluded", "reason": row["excluded"].get("reason", "")}
                                          for k in assigned}} if row.get("excluded", {}).get("kind") in
                             ("excluded", "excused", "artist", "skipped") and row["excluded"].get("reason") else {})})
+    options = json.loads(lease.get('annotation_json') or '{}')
+    if 'tag' not in assigned:
+        options['artist_inject_tags'] = False
+    if 'nl' not in assigned:
+        options['artist_inject'] = False
     result = merge(c, lease["repo"], lease["pkg"], pkg["sha256"], expected, filtered, lease['issued_at'],
-                   annotation=json.loads(lease.get('annotation_json') or '{}'))
+                   annotation=options, artist_policy=artist_policy)
     return {"ok": True, "report": result}
 
 
 def reports(c):
     return {(r["repo"], r["pkg"]): json.loads(r["report_json"]) for r in c.execute(
-        "SELECT a.* FROM package_artifacts a JOIN packages p ON p.repo=a.repo AND p.id=a.pkg AND p.sha256=a.source_sha256")}
+        "SELECT a.repo,a.pkg,a.report_json FROM package_artifacts a INDEXED BY idx_artifact_report JOIN packages p"
+        " ON p.repo=a.repo AND p.id=a.pkg AND p.sha256=a.source_sha256")}

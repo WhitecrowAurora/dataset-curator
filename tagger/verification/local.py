@@ -1,5 +1,6 @@
 """本地分片产物发现；聚合格式和逐图 JSON 使用相同的行契约。"""
 import json
+import os
 import re
 from pathlib import Path
 
@@ -12,17 +13,35 @@ def is_delivery(path):
     return '.delete' in Path(path).parts or (Path(path).name.startswith('artifacts-') and Path(path).name.endswith('-delivery.jsonl'))
 
 
+class LocalFiles:
+    """一次刷新内共用目录枚举；不跨刷新缓存磁盘状态。"""
+
+    def __init__(self, output):
+        output = Path(output)
+        self.aggregate = []
+        self.individual = []
+        suffixes = ('-tag.json', '-nl.json', '-tag.jsonl', '-nl.jsonl')
+        for p in output.rglob('*'):
+            name = os.path.normcase(p.name)
+            if p.parent == output and name.startswith('artifacts-') and p.suffix.lower() in ('.jsonl', '.json', '.parquet'):
+                if not is_delivery(p) and not superseded(p):
+                    self.aggregate.append(p)
+            if ('.delete' not in p.parts and not p.name.startswith('artifacts-')
+                    and name.endswith(suffixes) and p.is_file()):
+                self.individual.append(p)
+        snapshot = output / SNAPSHOT_NAME
+        self.snapshot = [snapshot] if snapshot.is_file() else []
+
+    def paths(self, package, isolated=False):
+        stem = shard_stem(package)
+        aggregate = [p for p in self.aggregate
+                     if isolated or re.fullmatch(r'artifacts-\d+', p.stem)
+                     or p.stem == f'artifacts-{stem}' or p.stem.startswith(f'artifacts-{stem}-')]
+        return sorted(aggregate + self.individual + self.snapshot)
+
+
 def paths(output, package, isolated=False):
-    output = Path(output)
-    stem = shard_stem(package)
-    aggregate = [p for p in output.glob('artifacts-*') if p.suffix.lower() in ('.jsonl', '.json', '.parquet')
-                 and not is_delivery(p) and not superseded(p)
-                 and (isolated or re.fullmatch(r'artifacts-\d+', p.stem)
-                      or p.stem == f'artifacts-{stem}' or p.stem.startswith(f'artifacts-{stem}-'))]
-    individual = [p for pattern in ('*-tag.json', '*-nl.json', '*-tag.jsonl', '*-nl.jsonl')
-                  for p in output.rglob(pattern) if p.is_file() and '.delete' not in p.parts and not p.name.startswith('artifacts-')]
-    snapshot = output / SNAPSHOT_NAME
-    return sorted(aggregate + individual + ([snapshot] if snapshot.is_file() else []))
+    return LocalFiles(output).paths(package, isolated)
 
 
 def rows(files, expected=None):
@@ -45,16 +64,11 @@ def rows(files, expected=None):
 
 def failure_rows(path, package, expected):
     """逐侧取最后一条账本状态；一侧冲销不能消除另一侧失败。"""
-    from ..fox_worker import _same_shard
+    from ..inference.failure_ledger import entries, shard_name
     known, latest = set(expected), {}
-    if not Path(path).is_file():
-        return []
-    for row in read_rows([path]):
-        iid = row.get('image_id')
-        if iid not in known or (row.get('shard') and not _same_shard(row['shard'], package)):
-            continue
-        for part in row.get('parts', ('tag', 'nl')):
-            if part in ('tag', 'nl'):
-                latest[iid, part] = row
+    package = shard_name(package)
+    for (shard, iid, part), row in entries(path):
+        if iid in known and (not shard or shard == package):
+            latest[iid, part] = row
     return [{'image_id': iid, 'ts': row.get('ts', 0), 'outcomes': {part: {'status': 'failed', 'reason': str(row.get('error') or '').strip()}}}
             for (iid, part), row in latest.items() if not row.get('resolved')]

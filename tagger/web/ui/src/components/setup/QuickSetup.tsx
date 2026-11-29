@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ArrowLeft, ArrowRight, CheckCircle2, Loader2, RotateCcw, Wand2, X } from 'lucide-react'
 import { api, type ModelCatalog, type SetupState } from '../../lib/api'
-import { loadSetup, saveSetup, setupError, SETUP_STEPS, PRECISION_LABELS, type SetupData, type SetupDraft } from '../../lib/setup'
+import { loadSetup, saveSetup, setupAcceleration, setupError, SETUP_STEPS, PRECISION_LABELS, type SetupData, type SetupDraft } from '../../lib/setup'
 import { ErrorBox, ToggleRow } from '../ui/controls'
 import { Field, SetupFields } from './SetupFields'
 import { ModelPreparation } from './ModelPreparation'
@@ -100,7 +100,8 @@ export function QuickSetup({ onSaved, onOpen, onOpenChange }: {
     if (draft.endpoint !== data.catalog.endpoint) await api.saveEndpoint(draft.endpoint.trim())
     if (draft.proxy !== data.catalog.proxy) await api.saveProxy(draft.proxy.trim())
   }
-  const preparation = useModelPreparation(open ? draft : null, saveDownloadSettings, onCatalog, token)
+  const acceleration = data && draft ? setupAcceleration(draft, data.options) : null
+  const preparation = useModelPreparation(open ? draft : null, saveDownloadSettings, onCatalog, token, acceleration)
   cancelPreparation.current = preparation.cancel
   const prepared = Boolean(data && draft && !preparation.error && weightsReady(draft, data.catalog)
     && (preparation.ready || (data.state.completed && preparationKey(draft) === preparationKey(data.draft))))
@@ -128,8 +129,8 @@ export function QuickSetup({ onSaved, onOpen, onOpenChange }: {
     } else setStep(step + 1)
   }
   const updateDraft = (value: SetupDraft) => {
-    if (value.engine === 'llamacpp' && value.precision === 'q8'
-      && !data?.catalog.vlm.find((m) => m.key === value.model)?.gguf_ready?.includes('q8')) {
+    if (((value.engine === 'llamacpp' && value.precision === 'q8') || value.precision === 'q5')
+      && !data?.catalog.vlm.find((m) => m.key === value.model)?.gguf_ready?.includes(value.precision)) {
       value = { ...value, precision: 'q6' }
     }
     setDraft(value)
@@ -172,12 +173,11 @@ export function QuickSetup({ onSaved, onOpen, onOpenChange }: {
                     <span className="mb-1 block font-mono">{i < step ? '✓' : `0${i + 1}`}</span>{label}</li>)}</ol>
                 <h3 className="mb-5 text-base font-semibold text-lx">{SETUP_STEPS[step]}</h3>
                 {step === 0 && <div className="mb-6 space-y-3">
-                  <Field label="Hugging Face Token（可选）" hint="私有或受限模型、分片需要；公开资源可以留空。">
+                  <Field label="Hugging Face Token（可选）">
                     <input className="lx-input font-mono" aria-label="Hugging Face Token" type="password" autoComplete="off" disabled={busy}
                       placeholder={data.tokenSet ? '已配置，留空沿用' : 'hf_…'} value={token} onChange={(e) => setToken(e.target.value)} />
                   </Field>
-                  <ToggleRow checked={remember} onChange={setRemember} disabled={busy} label="在本机记住 Token"
-                    hint="供模型下载与 HF 分片共用；只向所选 Hugging Face 下载源发送，保存后不回显。" />
+                  <ToggleRow checked={remember} onChange={setRemember} disabled={busy} label="在本机记住 Token" />
                   {data.tokenSet && <button type="button" className="lx-btn-ghost text-xs" disabled={busy} onClick={async () => {
                     setBusy(true)
                     try { await api.saveHfToken({ token: '', repo: '', remember: false }); setData({ ...data, tokenSet: false }) }
@@ -186,8 +186,13 @@ export function QuickSetup({ onSaved, onOpen, onOpenChange }: {
                 </div>}
                 {step === 2 ? <>
                   <fieldset disabled={busy || preparation.running} className="min-w-0"><ModelFields data={data} value={draft} onChange={updateDraft} /></fieldset>
+                  <fieldset disabled={busy || preparation.running} className="min-w-0 space-y-4">
+                    <SetupDevices data={data} value={draft} onChange={updateDraft} />
+                    {acceleration && <ToggleRow checked={draft.installAcceleration}
+                      onChange={(installAcceleration) => updateDraft({ ...draft, installAcceleration })}
+                      label={acceleration === 'torii-accel' ? '自动安装 Torii CUDA 加速（Triton + FLA）' : '自动安装 Qwen3-VL CUDA 加速（Triton）'} />}
+                  </fieldset>
                   <ModelPreparation preparation={preparation} />
-                  <fieldset disabled={busy || preparation.running} className="min-w-0"><SetupDevices data={data} value={draft} onChange={updateDraft} /></fieldset>
                 </> : <fieldset disabled={busy} className="min-w-0"><SetupFields step={step} data={data} value={draft}
                   onChange={updateDraft} secret={secret} onSecret={setSecret} /></fieldset>}
               </> : <>

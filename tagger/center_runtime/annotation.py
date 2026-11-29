@@ -39,6 +39,7 @@ def apply(ops, raw):
         artist['skip_when_missing'] = False
         artist['nl_style'] = 'template'
         import os
+        artist['force_inject'] = os.environ.get('FOXLABEL_ARTIST_CONFLICT_POLICY') == 'force'
         if os.environ.get('FOXLABEL_ARTIST_TABLE'):
             artist['table'] = os.environ['FOXLABEL_ARTIST_TABLE']
     if any(selected.get(k) for k in FIELDS):

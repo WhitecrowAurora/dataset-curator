@@ -62,12 +62,12 @@ export function HairReviewPanel() {
 
   return (
     <div className="flex flex-col gap-3"><details className="text-sm text-lx-secondary"><summary className="cursor-pointer">发色复核设置</summary><div className="mt-2"><HairSettingsPanel /></div></details>
-    <SectionPanel title="发色复核" description="PixAI → MobileNet → CAFormer → 动漫 Torii / 真人 Qwen；仍有争议时人工确认">
+    <SectionPanel title="发色复核">
       <details className="mb-4 text-xs text-lx-secondary"><summary className="cursor-pointer">单图测试 / 框选头部</summary><div className="mt-3 flex flex-col gap-2">
-        <SettingRow label="测试图片" help="多人图可在预览中框选头部，逐个角色处理">
+        <SettingRow label="测试图片" help="支持在预览中框选头部">
           <input type="file" accept="image/*" aria-label="测试图片" className="lx-input text-xs" onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
         </SettingRow>
-        <SettingRow label="PixAI 发色" help="已有结果可直接复用；留空自动运行 PixAI">
+        <SettingRow label="PixAI 发色">
           <select aria-label="PixAI 发色" className="lx-input text-xs" value={pixai} onChange={(e) => setPixai(e.target.value)}>
             <option value="">自动识别</option>
             {state?.colors.map((c) => <option key={c.color} value={c.color}>{c.label}</option>)}
@@ -76,7 +76,7 @@ export function HairReviewPanel() {
         <SettingRow label="图片类型">
           <select aria-label="图片类型" className="lx-input text-xs" value={media} onChange={(e) => setMedia(e.target.value)}><option value="anime">动漫 · Torii</option><option value="photo">真人 · Qwen</option><option value="unknown">混合 / 未知 · Qwen</option></select>
         </SettingRow>
-        <SettingRow label="可见头发" help="确认有头发后才允许两个分类器直接通过；未知时交给 VLM 复核">
+        <SettingRow label="可见头发">
           <select aria-label="可见头发" className="lx-input text-xs" value={visible} onChange={(e) => setVisible(e.target.value)}><option value="unknown">由模型复核</option><option value="yes">确认有头发</option><option value="no">没有头发</option></select>
         </SettingRow>
         {preview && <HairCrop key={preview} src={preview} onChange={setCrop} />}

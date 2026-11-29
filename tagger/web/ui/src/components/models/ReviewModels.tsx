@@ -33,7 +33,7 @@ export function ReviewModels() {
   }, [downloading])
 
   return (
-    <SectionPanel title="发色与动漫复核" description="下载后由现有流程自动调用；Torii 使用模型管理中的 llama.cpp 运行时。">
+    <SectionPanel title="发色与动漫复核">
       <div className="space-y-3">
         {rows.map(row => (
           <div key={row.key} className="rounded-xl border border-lx p-4" data-review-model={row.key}>

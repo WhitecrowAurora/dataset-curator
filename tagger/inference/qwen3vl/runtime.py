@@ -9,7 +9,7 @@ from pathlib import Path
 
 from ...config import GGUF_PRECISIONS, ConfigError
 
-VERSION = "lulynx-qwen3vl-0.26"
+VERSION = "lulynx-qwen3vl-0.34"
 PRECISIONS = ("fp16", "bf16", "fp8", "int8", "w4a16", "f16", "q4", "q5", "q6", "q8")
 OPTIMIZED_PRECISIONS = ("q4", "q5", "q6", "q8", "fp8", "int8")
 ROOT = Path(__file__).resolve().parents[3]

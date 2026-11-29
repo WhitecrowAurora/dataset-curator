@@ -1,6 +1,8 @@
 """本地历史产物发现与明确来源关联；本机路径不发往中心。"""
 import hashlib
 import json
+import os
+import stat
 from pathlib import Path
 
 from ...artifacts import shard_stem
@@ -46,17 +48,32 @@ class Inventory:
         return row
 
     def scan(self):
+        from ...verification.local import LocalFiles
+
         rows = []
+        directories, metadata = {}, {}
+
+        def file_info(path):
+            if path not in metadata:
+                try:
+                    info = path.stat()
+                    metadata[path] = info if stat.S_ISREG(info.st_mode) else None
+                except OSError:
+                    metadata[path] = None
+            return metadata[path]
+
         for row in self.bindings():
             output = Path(row["out_dir"])
-            from ...verification.local import paths
-            files = paths(output, row['package'])
+            if output not in directories:
+                directories[output] = LocalFiles(output)
+            files = directories[output].paths(row['package'])
             ledgers = [p for name in ('failures.jsonl', 'skipped.jsonl', 'excused.jsonl')
-                       if (p := output / name).is_file()]
+                       if file_info(p := output / name) is not None]
             source = Path(row["source"])
-            status = "ready" if source.is_file() and files else "missing_local_files"
+            status = "ready" if file_info(source) is not None and files else "missing_local_files"
             fingerprint = hashlib.sha256(json.dumps(
-                [(str(p), p.stat().st_size, p.stat().st_mtime_ns) for p in [source, *files, *ledgers] if p.is_file()],
+                [(str(p), info.st_size, info.st_mtime_ns) for p in [source, *files, *ledgers]
+                 if (info := file_info(p)) is not None],
                 ensure_ascii=False).encode()).hexdigest()
             rows.append({**row, "status": status, "files": [str(p) for p in files], "fingerprint": fingerprint})
         return rows
@@ -70,7 +87,10 @@ class Inventory:
         from ...verification.local import is_delivery
         data = read_json(self.path) or {}
         roots = {Path(self.center.config()["out_dir"]), *(Path(p) for p in data.get('search_dirs', []))}
-        linked = {str(Path(f).resolve()) for r in (rows if rows is not None else self.scan()) for f in r["files"]}
+        files = {f for r in (rows if rows is not None else self.scan()) for f in r["files"]}
+        linked = {str(Path(f).resolve()) for f in files}
         return [{'name': p.name, 'path': str(p), 'reason': '缺少本地原分片或来源关联'}
-                for p in sorted({p.resolve() for root in roots for pattern in ('artifacts-*.jsonl','artifacts-*.json','artifacts-*.parquet')
-                                 for p in root.rglob(pattern)}) if not is_delivery(p) and not superseded(p) and str(p) not in linked] + data.get('discovery_issues', [])
+                for p in sorted({p.resolve() for root in roots for p in root.rglob('*')
+                                 if os.path.normcase(p.name).startswith('artifacts-')
+                                 and os.path.normcase(p.name).endswith(('.jsonl', '.json', '.parquet'))})
+                if not is_delivery(p) and not superseded(p) and str(p) not in linked] + data.get('discovery_issues', [])

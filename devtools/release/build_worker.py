@@ -12,18 +12,21 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 SOURCES = (
     "fox_worker.py", "netutil.py", "hardware.py", "nl_api.py",
-    "center_delivery.py", "blob_client.py", "artifacts.py", "schema.py", "storage/atomic.py",
+    "center_delivery.py", "blob_client.py", "artifacts.py", "schema.py",
+    "storage/atomic.py", "storage/collections.py", "tmpdir.py",
     "center_runtime/__init__.py", "center_runtime/artifacts.py", "center_runtime/liveness.py",
     "center_runtime/identity.py", "center_runtime/download_segments.py",
-    "center_runtime/annotation.py",
-    "center_runtime/lease_state.py",
+    "center_runtime/annotation.py", "center_runtime/nl_language.py", "center_runtime/skip_reporting.py",
+    "center_runtime/lease_state.py", "center_runtime/nl_execution.py",
     "center_runtime/artist.py",
-    "center_runtime/progress.py",
+    "center_runtime/progress.py", "web/__init__.py", "web/job_progress.py",
+    "center_runtime/model_lifecycle.py", "center_runtime/totals.py",
     "center_runtime/snapshot.py",
     "center_runtime/network.py",
     "center_runtime/download_network.py",
     "center_runtime/download_transfer.py",
     "center_runtime/delivery_state.py",
+    "inference/__init__.py", "inference/failure_ledger.py", "inference/torii_caption.py",
     "verification/__init__.py", "verification/history.py", "verification/payload.py", "verification/source.py", "verification/local.py",
     "naming.py",
 )
@@ -36,6 +39,7 @@ import base64
 import importlib.abc
 import importlib.util
 import io
+from pathlib import Path
 import sys
 import zipfile
 
@@ -60,7 +64,7 @@ class _Sources(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     def exec_module(self, module):
         name = module.__name__.replace('.', '/')
         source = name + ('/__init__.py' if module.__spec__.submodule_search_locations is not None else '.py')
-        module.__file__ = __file__ + '/' + source
+        module.__file__ = str(Path(__file__).resolve().parent / source)
         exec(compile(self.archive.read(source), module.__file__, 'exec'), module.__dict__)
 
 

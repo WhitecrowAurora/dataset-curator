@@ -55,7 +55,7 @@ export function OfflineTasks() {
           disabled={state.running || busy} token={token} onToken={setToken} remember={remember} onRemember={setRemember}
           tokenSet={tokenSet} onClear={() => { setToken(''); setTokenSet(false); void act(() => api.centerOfflineConfigure({ ...config, hf_token: '' })) }} />
       </details>}
-      <SettingRow label="分片素材目录" help="已有分片放在这里；缺少的分片自动从 HF 下载。私有仓库使用本机 HF token。">
+      <SettingRow label="分片素材目录" help="缺片自动从 HF 下载">
         <div className="flex gap-2"><input className="lx-input text-xs" aria-label="离线素材目录" value={shards} disabled={state.running} onChange={(e) => setShards(e.target.value)} />
           <button type="button" className="lx-btn-ghost" disabled={state.running} onClick={() => openPicker(shards, setShards)}>浏览</button></div>
       </SettingRow>
@@ -63,7 +63,7 @@ export function OfflineTasks() {
         <div className="flex gap-2"><input className="lx-input text-xs" aria-label="离线产物目录" value={out} disabled={state.running} onChange={(e) => setOut(e.target.value)} />
           <button type="button" className="lx-btn-ghost" disabled={state.running} onClick={() => openPicker(out, setOut)}>浏览</button></div>
       </SettingRow>
-      <SettingRow label="网页回收包范围" help="默认导出全部已完成分片；超过 64 MiB 时可选择单个分片导出。">
+      <SettingRow label="网页回收包范围" help="超 64 MiB 可分片导出">
         <select className="lx-input text-xs" aria-label="网页回收包分片" value={exportPackage} disabled={busy || state.running} onChange={(e) => setExportPackage(e.target.value)}>
           <option value="">全部已完成分片</option>
           {state.tasks.map((task) => <option key={`${task.repo}/${task.package}`} value={`${task.repo}/${task.package}`}>{task.package}</option>)}

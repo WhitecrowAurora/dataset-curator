@@ -286,7 +286,7 @@ export function ErrorBox({
   return (
     <div
       role="alert"
-      className={`flex items-start gap-3 rounded-lx-sm border-l-2 ${palette.border} ${palette.bg} px-4 py-3`}
+      className={`lx-reveal flex items-start gap-3 rounded-lx-sm border-l-2 ${palette.border} ${palette.bg} px-4 py-3`}
     >
       <Icon className={`w-4 h-4 ${palette.text} shrink-0 mt-0.5`} />
       <div className="min-w-0">

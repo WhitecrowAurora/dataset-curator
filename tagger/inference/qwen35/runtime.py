@@ -5,7 +5,7 @@ import json
 import sys
 from pathlib import Path
 
-VERSION = "lulynx-qwen35-0.8"
+VERSION = "lulynx-qwen35-0.25"
 MAX_BATCH_SIZE = 256
 REPO = "Minthy/ToriiGate-0.5"
 REVISION = "7d6b237af26e69f6ee9b381fe7beb3340cecabae"

@@ -38,17 +38,23 @@ export function HistoryArtifacts({ locked }: { locked: boolean }) {
     finally { setBusy(false) }
   }
   const working = locked || busy || Boolean(state?.running) || Boolean(state?.blocked_reason)
+  const items = state?.items.filter(item => item.local_status === 'ready') ?? []
+  const reported = items.filter(item => item.remote_status === 'reported').length
+  const unreported = items.filter(item => item.remote_status === 'unreported').length
   return <SectionPanel title="本地已做结果" trailing={<button className="lx-btn-ghost" type="button" disabled={working}
-    onClick={() => void act(() => api.centerHistoryDiscover())}>重新识别</button>}>
+    onClick={() => void act(() => api.centerHistoryDiscover())}>发现本地结果并对账</button>}>
     <p className="mb-3 text-xs text-lx-muted">自动查找本地产物和原分片。核对 TAG / NL 后上报中心，已成功的图片会在后续处理时跳过。</p>
     {(state?.blocked_reason || locked) && <p role="status" className="mb-3 text-xs text-lx-warning">{state?.blocked_reason || '请先停止当前任务，再核对或补注入历史产物。'}</p>}
-    <button className="lx-btn-primary mb-3" type="button" disabled={working}
-      onClick={() => void act(() => api.centerHistoryCheck())}>{state?.running ? '正在处理…' : '核对并上报'}</button>
-    <button className="lx-btn-ghost ml-2" type="button" disabled={working}
-      onClick={() => folder.pick('', (path) => void act(() => api.centerHistoryDirectory(path)))}>查找其他目录</button>
-    <p className="mt-2 mb-3 text-xs text-lx-muted">补注入会按图片 ID 核对仓库画师表；未配置目录时自动查找唯一匹配的分表，不运行模型。重复前缀自动合并，画师不一致时列出待核对项；强制模式按表替换完整前缀，原文件保留在 .delete 中。</p>
+    <p className="mb-3 text-sm" aria-live="polite">已上报 {reported} 片 · 未上报 {unreported} 片 · 待核实 {items.length - reported - unreported} 片</p>
+    {unreported > 0 && <button className="lx-btn-primary mb-3" type="button" disabled={working}
+      onClick={() => void act(() => api.centerHistoryCheck())}>手动同步未上报的 {unreported} 片</button>}
     {(error || pollError) && <p role="alert" className="text-xs text-lx-warning">{error || pollError}</p>}
     {state?.message && <p role="status" className="mb-3 text-xs text-lx-muted">{state.message}</p>}
+    <details className="mt-3">
+    <summary className="cursor-pointer text-xs text-lx-muted">查看历史分片与补报操作（{state?.items.length ?? 0} 片）</summary>
+    <button className="lx-btn-ghost mt-3" type="button" disabled={working}
+      onClick={() => folder.pick('', (path) => void act(() => api.centerHistoryDirectory(path)))}>查找其他目录</button>
+    <p className="mt-2 mb-3 text-xs text-lx-muted">画师整理按图片 ID 对照画师表处理，不重跑模型；遇到与原前缀不一致的条目会列出明细供核对，点「按表覆盖画师并上报」才会替换（原文件备份在 .delete）。</p>
     <details>
     <summary className="cursor-pointer text-xs text-lx-muted">未识别到？补充关联</summary>
     <form className="grid gap-3 sm:grid-cols-2" onSubmit={(e) => { e.preventDefault(); void act(() => api.centerHistoryBind(draft)) }}>
@@ -67,19 +73,23 @@ export function HistoryArtifacts({ locked }: { locked: boolean }) {
           <button type="button" className="lx-btn-ghost shrink-0" disabled={working}
             onClick={() => void act(() => api.centerHistoryRemove(item.id))}>解除关联</button>
         </div>
-        <p className="mt-1 text-lx-muted">{STATUS[item.status] ?? item.status} · {item.files.length} 个文件</p>
+        <p className="mt-1 text-lx-muted">{item.remote_status === 'reported' ? '服务器已收到' : item.remote_status === 'unreported' ? '未上报' : '上报状态待核实'} · {STATUS[item.status] ?? item.status} · {item.files.length} 个文件</p>
         <div className="mt-2 flex flex-wrap gap-2">
           <button type="button" className="lx-btn-ghost" disabled={working || item.local_status !== 'ready'}
-            onClick={() => void act(() => api.centerHistoryCheck({reinject: 'missing', candidate_id: item.id}))}>补注入画师并上报</button>
+            onClick={() => void act(() => api.centerHistoryCheck({reinject: 'missing', candidate_id: item.id}))}>仅补全缺失画师并上报</button>
           <button type="button" className="lx-btn-ghost" disabled={working || item.local_status !== 'ready'}
-            onClick={() => void act(() => api.centerHistoryCheck({reinject: 'force', candidate_id: item.id}))}>强制重新注入并上报</button>
+            onClick={() => void act(() => api.centerHistoryCheck({reinject: 'force', candidate_id: item.id}))}>按表覆盖画师并上报</button>
         </div>
         {item.report?.error && <p className="text-lx-warning">{item.report.error}</p>}
         {item.report?.artist_reinject && <div className="mt-2 space-y-1 text-lx-muted">
           <p className="break-all">画师表：{item.report.artist_reinject.source}</p>
+          {Boolean(item.report.artist_reinject.image_ids?.length) && <details>
+            <summary className="cursor-pointer">查看全部冲突图片 ID（{item.report.artist_reinject.image_ids!.length} 张）</summary>
+            <p className="mt-1 select-all break-words font-mono">{item.report.artist_reinject.image_ids!.join('、')}</p>
+          </details>}
           <p>{item.report.artist_reinject.origin === 'center'
-            ? `中心发现 ${item.report.artist_reinject.review_count} 条旧画师前缀需核对，尚未完成登记；核对后可强制按表替换。`
-            : `已补注入 TAG ${item.report.artist_reinject.changed_tag} 条、NL ${item.report.artist_reinject.changed_nl} 条；待核对 ${item.report.artist_reinject.review_count} 条，尚未回传。`}</p>
+            ? `中心发现 ${item.report.artist_reinject.review_count} 条画师前缀与画师表不一致，暂未登记；核对下方明细后可点「按表覆盖画师并上报」。`
+            : `已补全 TAG ${item.report.artist_reinject.changed_tag} 条、NL ${item.report.artist_reinject.changed_nl} 条；另有 ${item.report.artist_reinject.review_count} 条待核对，暂未回传。`}</p>
           {item.report.artist_reinject.review_samples.map((r) => <p key={`${r.image_id}/${r.part}`} className="break-all text-lx-warning">
             图片 {r.image_id} · {r.part.toUpperCase()} · 原前缀：{r.existing_prefix} · 表中画师：{r.artists.join('、')} · {r.reason}
           </p>)}
@@ -96,6 +106,7 @@ export function HistoryArtifacts({ locked }: { locked: boolean }) {
         {state.unlinked.map((r, index) => <p key={r.path + index} className="break-all" title={r.path}>{r.name} · {r.reason}</p>)}
       </div>}
     </div>
+    </details>
     {folder.dialog}
   </SectionPanel>
 }

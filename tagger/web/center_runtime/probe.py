@@ -124,8 +124,8 @@ def run(center, inference, cancel, phase):
     if cfg['mode'] != 'nl' and cfg['tag_backend'] != 'none':
         dimensions.append(('tag_batch', [1, 2, 4, 8]))
     if cfg['mode'] != 'tag':
-        from ...inference.qwen35.runtime import MAX_BATCH_SIZE
-        cap = (MAX_BATCH_SIZE if cfg['nl_engine'] == 'native' else 1) if cfg['nl_model'] == 'torii-gate-0.5' else 12
+        from ...inference.torii_runtime import slot_count
+        cap = slot_count(cfg['nl_engine'], 12) if cfg['nl_model'] == 'torii-gate-0.5' else 12
         dimensions.append(('concurrency', [n for n in (1, 2, 4, 6, 8, 12) if n <= cap and n <= len(batch)]))
     report = {'sample_count': len(batch), 'rows': [], 'recommended': {}, 'created_at': time.time(),
               'note': '小样本预热与真实打标测量；建议值需确认下发，长期稳定性仍需正式任务观察'}

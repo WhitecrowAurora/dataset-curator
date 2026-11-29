@@ -42,7 +42,7 @@ secret 自 3.2 起**由本机自持**：本地没有就生成一把 `flw_...` �
 ------
 0 正常（含"池子空了"与 --once 完成）   2 用法/配置错误
 3 认证失败（secret 冲突/被占用）        4 下载或校验失败
-5 租约已关闭（管理员释放/已申报过，需重新握手） 6 任务命令失败（fail 已申报）
+5 租约不可继续使用（原因见服务端记录） 6 任务命令失败（fail 已申报）
 7 连续失败到上限已停手（需人工看一眼；长驻模式下 5/6 都不会退出，只有 7 会）
 130 登录或查询被中断（未完成，需重试）
 """
@@ -52,7 +52,9 @@ from __future__ import annotations
 import argparse
 import errno
 import hashlib
+import http.client
 import json
+import math
 import os
 import platform
 import secrets
@@ -67,15 +69,29 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from functools import lru_cache
 from pathlib import Path
+from re import fullmatch
 from .center_runtime.network import opener
 from .center_runtime.download_network import curl_env, uses_proxy
 from .center_runtime import download_transfer
 from .center_runtime.download_transfer import DownloadError, RangeUnsupported
 from .center_runtime.identity import pending_path, read_for_login, saved_path, write_identity
 from .center_runtime.download_segments import plan_path
+from .center_runtime.model_lifecycle import EXIT_RELOAD, recycle
 
 VERSION = "3.4.0"      # 3.4：CDN 选优 + 多连接分段下载 + 预取 prelock；3.3：本机重试 + 长驻不退；3.2：本机自持 secret
+
+
+@lru_cache(maxsize=1)
+def client_version() -> str:
+    try:
+        stamp = Path(__file__).with_name("_build.txt").read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        return VERSION
+    return f"{VERSION}+{stamp}" if fullmatch(r"[0-9]{8}\.[0-9]{9}", stamp) else VERSION
+
+
 DEFAULT_SERVER = "http://127.0.0.1:31831"
 CONFIG = Path(os.environ.get("FOXLABEL_WORKER_CONFIG")
               or Path.home() / ".config" / "fox-label" / "worker.json")
@@ -221,7 +237,10 @@ def api(cfg: dict, path: str, body: dict, timeout: float = 15, retries: int = 2)
             with opener(url, cfg).open(req, timeout=timeout) as r:
                 return json.loads(r.read().decode() or "{}")
         except urllib.error.HTTPError as e:
-            body_txt = e.read().decode(errors="replace")
+            try:
+                body_txt = e.read().decode(errors="replace")
+            except (OSError, http.client.HTTPException):
+                body_txt = ''
             if e.code == 401:
                 raise AuthError(_err(body_txt) or "secret 不匹配")
             if e.code in (502, 503, 504) and attempt < retries:
@@ -238,7 +257,8 @@ def api(cfg: dict, path: str, body: dict, timeout: float = 15, retries: int = 2)
             except Exception:
                 err.retry_after = 0.0
             raise err
-        except (urllib.error.URLError, socket.timeout, ConnectionError) as e:
+        except (urllib.error.URLError, socket.timeout, ConnectionError,
+                http.client.HTTPException, json.JSONDecodeError) as e:
             last = e
             if attempt < retries:
                 time.sleep(1.5 * (attempt + 1))
@@ -428,7 +448,7 @@ def cmd_login(args) -> int:
     except OSError as e:
         die(EXIT_USAGE, f"本机登录凭据保存失败，尚未连接服务端：{e}")
     try:
-        body = {"client_ver": VERSION}
+        body = {"client_ver": client_version()}
         if os.environ.get("FOXLABEL_REGISTER_ONLY") == "1":
             body["register_only"] = True
         res = api(cfg, "/api/v1/handshake", body, retries=0)
@@ -995,7 +1015,7 @@ SKIP_BATCH = 50
 SKIP_SCAN_INTERVAL = 120.0
 
 
-def _skip_rows(out_dir: Path, package: str, *, per_part=False) -> list[dict]:
+def _skip_rows(out_dir: Path, package: str, *, per_part=False, on_error=None) -> list[dict]:
     """读出某分片的跳过/剔除明细，按 image_id 排序去重。
 
     ★必须按 `shard == package` 过滤：worker 的 out_dir 是**所有租约共用**的
@@ -1033,6 +1053,8 @@ def _skip_rows(out_dir: Path, package: str, *, per_part=False) -> list[dict]:
             # ★不能静默 pass：读不动就等于这一片一条明细都报不出去，日志里
             #   却一切正常。至少要说一声，否则"服务端收不到"永远查不出原因。
             log(f"[warn] 读不了账本 {path}（{e}），本片明细可能不完整")
+            if on_error is not None:
+                on_error()
     return sorted(out.values(), key=lambda r: r["image_id"])
 
 
@@ -1126,6 +1148,7 @@ class SkipReporter:
         self.next_at = 0.0               # 0 = 第一拍立刻扫（早发现早报）
         self.enabled = True
         self.total_sent = 0
+        self._scanned_signature = None
 
     def disable(self, why: str) -> None:
         if self.enabled:
@@ -1171,8 +1194,16 @@ class SkipReporter:
             self.disable("手里没有租约 ID")
             return
         if not self.pending:
-            fresh = [r for r in _skip_rows(self.out_dir, self.package)
+            from .center_runtime.skip_reporting import ledger_signature
+            signature = ledger_signature(self.out_dir)
+            if signature is not None and signature == self._scanned_signature:
+                return
+            read_errors = []
+            fresh = [r for r in _skip_rows(self.out_dir, self.package,
+                                          on_error=lambda: read_errors.append(True))
                      if r["image_id"] not in self.sent]
+            # 保存读取前的签名，读取期间有追加时下一周期会再扫描；读取失败也重试。
+            self._scanned_signature = None if read_errors else signature
             self.pending = fresh
         while self.pending:
             batch = self.pending[:SKIP_BATCH]
@@ -1216,13 +1247,13 @@ def declare_finish(cfg: dict, lease_id: str, ok: bool, reason: str,
                    progress: dict, note: str | None = None,
                    fail_kind: str = "", metrics: dict | None = None,
                    parts: dict | None = None, local_report: dict | None = None,
-                   stop: threading.Event | None = None) -> dict:
+                   stop: threading.Event | None = None, continue_partial: bool = False) -> dict:
     """finish 申报（SPEC-declare §7.2）：done/failed 都必须显式申报。
 
     网络不通时本地退避重试（1/2/4…上限 300s）。心跳覆盖申报过程；
     在线租约成功上报后续期 48 小时，被撤销或过期时停止提交。
 
-    409（租约已关闭：管理员已释放/重复申报）不重试，直接抛 ApiError 给上层。
+    409 等永久错误直接交上层；408、429 和临时服务端错误退避重试。
     兼容期兜底：finish 响应里的 rejected 分支按原契约保留解析，新服务端
     该字段恒为空、不会触发，仅防未来语义回摆。
     """
@@ -1232,6 +1263,7 @@ def declare_finish(cfg: dict, lease_id: str, ok: bool, reason: str,
     except ValueError:
         first_wait = 1.0
     body = {"lease_id": lease_id, "progress": progress,
+            **({"continue_partial": True} if continue_partial and not ok else {}),
             **({'local_complete':True} if ok and os.environ.get('FOXLABEL_LOCAL_COMPLETE')=='1' else {}),
             **({'local_report':local_report} if local_report is not None else {}),
             **({"stats": note} if note else {}), **({} if ok else {"reason": reason}),
@@ -1246,7 +1278,7 @@ def declare_finish(cfg: dict, lease_id: str, ok: bool, reason: str,
     tries = 0
     while True:
         if stop is not None and stop.is_set():
-            raise ApiError(409, '租约已被中心撤销，未提交的产物保留在本地')
+            raise ApiError(409, '当前租约已不可继续使用，未提交的产物保留在本地')
         try:
             # retries=0：重试完全交给上面的退避循环（可观测、有日志、受
             # FINISH_RETRY_MAX 约束），不让 api() 的内部重试把短时断网吞掉。
@@ -1255,11 +1287,14 @@ def declare_finish(cfg: dict, lease_id: str, ok: bool, reason: str,
             if rejected:               # 契约兜底：新服务端恒空，仅留解析
                 log(f"[warn] finish 响应含 rejected={rejected}（兼容分支，未触发）")
             return res
-        except ApiError:
-            raise                     # 4xx（401/409/…）：重试没有意义
-        except (NetError, urllib.error.URLError, socket.timeout, ConnectionError) as e:
+        except (ApiError, NetError, urllib.error.URLError, socket.timeout, ConnectionError) as e:
+            if isinstance(e, ApiError) and e.code not in (408, 429) and not 500 <= e.code < 600:
+                raise
             tries += 1
             wait = min(wait * 2 if wait else first_wait, FINISH_RETRY_MAX)
+            retry_after = getattr(e, 'retry_after', 0)
+            if isinstance(retry_after, (int, float)) and math.isfinite(retry_after):
+                wait = min(FINISH_RETRY_MAX, max(wait, retry_after))
             log(f"[warn] finish 申报失败（第 {tries} 次）：{e}——"
                 f"{wait:.0f}s 后重试，等待中心确认")
             if stop is None:
@@ -1267,7 +1302,8 @@ def declare_finish(cfg: dict, lease_id: str, ok: bool, reason: str,
             else:
                 stop.wait(wait)
 
-def run_task(lease: dict, shard: Path, args, state: RunState, out_dir: Path) -> int:
+def run_task(lease: dict, shard: Path, args, state: RunState, out_dir: Path, *,
+             execution=None, language="") -> int:
     """跑外部命令（tagger / bridge）。--cmd 里可用占位符：
     {shard} {package} {out} {lease}"""
     if not args.cmd:
@@ -1280,7 +1316,8 @@ def run_task(lease: dict, shard: Path, args, state: RunState, out_dir: Path) -> 
     mine = parts_to_do(lease, args)
     if lease.get("resume_supported") and len(mine) > 1:
         for part in mine:
-            rc = run_task({**lease, "missing_parts": [part], "assigned_parts": [part]}, shard, args, state, out_dir)
+            rc = run_task({**lease, "missing_parts": [part], "assigned_parts": [part]}, shard, args, state, out_dir,
+                          execution=execution, language=language)
             if rc:
                 return rc
         return 0
@@ -1296,8 +1333,15 @@ def run_task(lease: dict, shard: Path, args, state: RunState, out_dir: Path) -> 
     env = dict(os.environ)
     from .center_runtime.annotation import environment as annotation_environment
     env.update(annotation_environment(lease))
+    from .center_runtime.nl_language import environment as language_environment
+    env.update(language_environment(lease, Path(args.out) if args.out else out_dir))
+    if execution is not None:
+        from .center_runtime.nl_execution import ENV_CLIENT, ENV_LANGUAGE, client_settings
+        env[ENV_CLIENT] = json.dumps({**json.loads(env[ENV_CLIENT]), **client_settings(execution)})
+        env[ENV_LANGUAGE] = language
     env.update({"FOXLABEL_PACKAGE": lease["package"], "FOXLABEL_LEASE_ID": lease["lease_id"],
                 "FOXLABEL_REPO": lease["repo"], "FOXLABEL_OUT": str(out_dir),
+                "FOXLABEL_SOURCE_SHA256": str(lease.get("sha256") or ""),
                 "FOXLABEL_PROGRESS": str(out_dir / ".fox-progress"),
                 # 这一片要我补哪几项（SPEC-parts §5）。空串 = 维持原样全做。
                 # 任务脚本据此关掉另一侧：只补 tag 的机器不该把 NL 模型也拉起来，
@@ -1397,6 +1441,28 @@ def do_one(cfg: dict, lease: dict, args, state: RunState,
     dl_retries = 0
     task_retries = 0
     try:
+        from .center_runtime import nl_execution
+        parts = parts_to_do(lease, args)
+        plan = nl_execution.plan_for(lease, parts)
+        local_config = os.environ.get(nl_execution.ENV_CONFIG)
+        precisions = None
+        if plan:
+            if not local_config:
+                return False, "本次租约要求客户端按语言加载本机模型", "config", metrics
+            precisions = nl_execution.wait_models(plan, lease, out_dir, state, log)
+            if precisions is None:
+                return False, "等待模型时租约已停止", "", metrics
+
+        def process():
+            if not local_config:
+                return run_task(lease, shard, args, state, out_dir)
+
+            def run(parts, execution, language):
+                return run_task({**lease, "missing_parts": parts, "assigned_parts": parts},
+                                shard, args, state, out_dir, execution=execution, language=language)
+
+            return nl_execution.execute(json.loads(local_config), plan, precisions, parts, state, run, log)
+
         if not args.no_download:
             from .center_runtime.delivery_state import save as save_delivery
             save_delivery(out_dir, lease, 'downloading')
@@ -1433,7 +1499,7 @@ def do_one(cfg: dict, lease: dict, args, state: RunState,
         if lease.get("resume_supported"):
             from .center_runtime.artifacts import resume
             resume(cfg, lease, out_dir, shard)
-        rc = run_task(lease, shard, args, state, out_dir)
+        rc = process()
         attempt = 0
         while rc != 0 and attempt < retries:
             attempt += 1
@@ -1441,7 +1507,7 @@ def do_one(cfg: dict, lease: dict, args, state: RunState,
             nap = 3 * attempt
             log(f"[retry] 任务命令失败（退出码 {rc}），{nap}s 后重试（{attempt}/{retries}）")
             time.sleep(nap)
-            rc = run_task(lease, shard, args, state, out_dir)
+            rc = process()
         metrics["task_s"] = round(time.time() - t_task, 1)
         metrics["retries"] = dl_retries + task_retries
         if state.total:
@@ -1592,7 +1658,7 @@ def _claim(cfg: dict) -> list[dict]:
     """
     # 顺带把这台机器已有的产出报上去，服务端会优先把同一片派回来；
     # hw（SPEC-link §1.1）是可选追加字段，收集失败降级为不报，不阻塞握手。
-    body = {"client_ver": VERSION, "local_pkgs": cfg.get("have") or []}
+    body = {"client_ver": client_version(), "local_pkgs": cfg.get("have") or []}
     hw = sanitize_hw(collect_hw(cfg))
     if hw is not None:
         body["hw"] = hw
@@ -1718,8 +1784,10 @@ def cmd_run(args) -> int:
             # 管理员随时可在面板人工释放。
             raise
         finally:
-            if returned and not interrupted:
+            if returned and not interrupted and rc != EXIT_RELOAD:
                 release_unused(cfg, held)
+        if rc == EXIT_RELOAD:
+            return rc
         last_work = time.time()
 
         if rc == EXIT_TASK:
@@ -1766,9 +1834,10 @@ def _run_loop(cfg: dict, args, out_dir: Path,
         # 服务端在同一批里给的下一片（prelock）。这一片跑活时顺手把它下好，
         # 交付完直接开工，不再有"下 20G 的空窗"。没有就是 None，行为不变。
         ahead = next((l for l in leases if l["kind"] == "prelock"), None)
-        from .center_runtime.artifacts import directory
+        from .center_runtime.artifacts import cleanup_download, directory
         actual_out = directory(out_dir, active) if active.get('resume_supported') else out_dir
         report = None
+        continue_partial = False
         from .center_runtime.liveness import Liveness
         with Liveness(cfg, leases, state, api) as live:
             try:
@@ -1825,28 +1894,35 @@ def _run_loop(cfg: dict, args, out_dir: Path,
                         log('[X] 本地产物仍有失败、漏项或冲突；当前租约与产物保留，重新开始可续做')
                         return EXIT_TASK
                 if getattr(args, "auto_upload", False) and (ok or active.get("resume_supported") and state.source_ready):
-                    from .center_delivery import deliver
+                    from .center_delivery import deliver_with_retry, incomplete_detail, partially_labeled
 
                     try:
-                        report = deliver(cfg, active, actual_out)
-                        if report and report.get('source_verification', {}).get('state') not in ('pending', 'failed') and not set(parts_to_do(active, args)).issubset(report["complete_parts"]):
-                            ok, detail, fail_kind = False, "逐图检查仍有失败、漏项或冲突", "incomplete"
+                        policy = 'ignore' if os.environ.get('FOXLABEL_IGNORE_ARTIST_CONFLICTS') == '1' else 'pause'
+                        report = deliver_with_retry(cfg, active, actual_out, state.stop, artist_policy=policy, log=log)
+                        review = (report or {}).get('artist_reinject') or {}
+                        if review.get('image_ids'):
+                            log('[画师冲突] 已保留原文：' + '、'.join(review['image_ids']))
+                        if report and (incomplete := incomplete_detail(report, parts_to_do(active, args))):
+                            continue_partial = (ok and os.environ.get('FOXLABEL_ARTIST_CONFLICT_POLICY') == 'force'
+                                                and partially_labeled(report, parts_to_do(active, args)))
+                            ok, detail, fail_kind = False, incomplete, "incomplete"
                     except Exception as e:
                         # 不关闭 active；重启后续接并补传，预锁仍由外层归还。
                         from .center_runtime.delivery_state import failed
                         rejected = failed(actual_out, active, e)
                         if rejected:
-                            log(f"[X] 中心验收未通过：{e}；已停止自动重试，本地产物保留")
+                            log(f"[X] 中心拒绝本次回传：{e}；已停止自动重试，本地产物保留")
                             if e.report:
                                 log('[验收明细] ' + json.dumps(e.report, ensure_ascii=False))
                             return EXIT_AUTH if e.code in (401, 403) else EXIT_LEASE if e.code == 409 else EXIT_USAGE
                         log(f"[X] 自动回传失败：{e}；产物与当前租约保留，重新开始可补传")
                         return EXIT_DOWNLOAD
+                live.begin_finish()
                 res = declare_finish(cfg, active["lease_id"], ok, detail,
                                      final_progress, note,
                                      fail_kind=fail_kind, metrics=metrics,
                                      parts=parts_declare(active, ok, args), local_report=local_report,
-                                     stop=state.stop)
+                                     stop=state.stop, continue_partial=continue_partial)
             except KeyboardInterrupt:
                 held.append(active)
                 raise
@@ -1858,9 +1934,7 @@ def _run_loop(cfg: dict, args, out_dir: Path,
                     from .center_runtime.delivery_state import failed
                     failed(actual_out, active, BlobClientError(e.msg, code=e.code))
                 if e.code == 409:
-                    # 租约已关闭：多半是管理员在面板释放过，或这条租约已申报过。
-                    log(f"[X] {e.msg}（租约已关闭——可能被管理员释放或已申报过，"
-                        f"停手退出；未提交的产物保留在本地，重新运行即可）")
+                    log(f"[X] {e.msg}；停止本次申报，产物保留在本地，请核对中心租约状态后续做")
                     return EXIT_LEASE
                 die(EXIT_USAGE, f"申报失败：{e}")
         # declare_finish 内部已把网络故障重试到成功；到这里申报一定已落账。
@@ -1868,12 +1942,21 @@ def _run_loop(cfg: dict, args, out_dir: Path,
         if not ok:
             if getattr(args, 'auto_upload', False) and report:
                 from .center_runtime.delivery_state import save
+                if continue_partial:
+                    report['partial_registered'] = True
                 save(actual_out, active, 'incomplete', error=detail, report=report)
             log(f"[X] 本次失败（已申报 fail）：{detail}")
+            if continue_partial:
+                log('[验收] 已保存成功图片，失败图片留待补标，本机等待中心后续派工')
+                if args.once or (os.environ.get('FOXLABEL_DRAIN_FILE') and Path(os.environ['FOXLABEL_DRAIN_FILE']).exists()):
+                    release_unused(cfg, res.get('leases') or [])
+                    return EXIT_OK
+                leases = res.get('leases') or []
+                if recycle(leases, held):
+                    return EXIT_RELOAD
+                continue
             # 申报 fail 的响应里服务端**照样会补派下一片**（assign 无条件执行）。
-            # 以前这里直接 return，那片就成了没人认领的 open 租约——申报制下不会
-            # 过期，只能等管理员释放，正是"池子莫名少几片"的来源之一。既然这一轮
-            # 已经失败了，先把它还回去，让别的设备马上能领。
+            # 这一轮已经失败，归还本次申报涉及的下一片，避免占用至租约到期。
             release_unused(cfg, res.get("leases") or [])
             return EXIT_TASK
         log(f"本地已完成 {active['package']}，等待回传；中心保留分项占用" if res.get('local_complete')
@@ -1881,6 +1964,8 @@ def _run_loop(cfg: dict, args, out_dir: Path,
         if getattr(args, 'auto_upload', False):
             from .center_runtime.delivery_state import save
             save(actual_out, active, 'pending' if res.get('verification_pending') else 'completed', report=report)
+            if not (args.no_download or res.get('local_complete') or res.get('verification_pending')):
+                cleanup_download(actual_out, active['package'], log)
         done["n"] += 1
         drain = os.environ.get("FOXLABEL_DRAIN_FILE")
         if args.once or (drain and Path(drain).exists()):
@@ -1892,6 +1977,9 @@ def _run_loop(cfg: dict, args, out_dir: Path,
             release_unused(cfg, res.get("leases") or [])
             return EXIT_OK
         leases = res.get("leases") or []
+        if recycle(leases, held):
+            log('当前分片已结束，保留下一片租约，卸载模型后继续')
+            return EXIT_RELOAD
         if leases:
             log("新派工：" + "、".join(f"{l['kind']}:{l['package']}" for l in leases))
     log("服务端没有更多派工，收工")

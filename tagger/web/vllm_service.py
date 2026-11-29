@@ -477,10 +477,11 @@ class VllmService:
         if eng == "vllm" and p in GGUF_PRECISIONS:
             raise ValueError(
                 f"{precision} 是 GGUF 的压缩档，只能用于 llama.cpp 引擎。")
-        # 槽位：0 / None = 按显存自动。上限 64 与 slot_plan 一致——再多
-        # 上下文总量就爆了，而且 12 之后吞吐本来就贴着拐点。
+        # Torii 使用专用容量规则；通用 llama.cpp 沿用 slot_plan 的上限。
         slots_n = None if slots in (None, 0, "") else int(slots)
-        if slots_n is not None and not 1 <= slots_n <= 64:
+        if model == torii_service.KEY:
+            slots_n = torii_plan["slots"]
+        elif slots_n is not None and not 1 <= slots_n <= 64:
             raise ValueError(f"槽位 slots={slots} 不合理：取 1~64（留空 = 按显存自动）")
         if slots_n is not None and eng == "vllm":
             # vLLM 的并发是 max_num_seqs，由调度器按批排；硬给它一个 -np

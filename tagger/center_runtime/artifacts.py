@@ -4,11 +4,8 @@ import json
 import time
 from pathlib import Path
 
-import urllib.request
-import urllib.error
-
 from ..artifacts import shard_stem
-from ..verification.history import read_rows, reconcile
+from ..verification.history import expand_exclusion, read_rows, reconcile
 from ..storage.atomic import write_json
 
 
@@ -17,6 +14,23 @@ def directory(root, lease):
     path = Path(root) / "sources" / key
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def cleanup_download(output, package, log):
+    """Remove the cached source after successful delivery."""
+    path = output / package
+    try:
+        # A source can be nested in the repository. Keep cleanup inside the
+        # package output directory, including when a parent is a symlink.
+        if path.is_symlink() or not path.resolve().is_relative_to(output.resolve()):
+            return
+        path.unlink()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        log(f"[warn] 分片已交付，清理下载文件失败：{exc}")
+    else:
+        log(f"[清理] 已清理下载的源分片：{package}")
 
 
 def headers(cfg, lease):
@@ -31,16 +45,13 @@ def headers(cfg, lease):
 
 
 def request(cfg, lease, action, body=None, timeout=120):
-    url = cfg["server"].rstrip("/") + "/api/blob/" + action
-    req = urllib.request.Request(url, data=json.dumps(body).encode() if body is not None else None,
-                                 headers={**headers(cfg, lease), 'Content-Type': 'application/json'})
-    from .network import opener
-    try:
-        with opener(url, cfg).open(req, timeout=timeout) as response:
-            return json.load(response)
-    except urllib.error.HTTPError as exc:
-        from ..blob_client import BlobClientError
-        raise BlobClientError.from_http(exc, req.get_method(), '/api/blob/' + action) from exc
+    from ..blob_client import BlobClient
+    client = BlobClient(cfg['server'], headers=headers(cfg, lease), network=cfg,
+                        timeout=timeout, deadline=time.monotonic() + timeout)
+    path = '/api/blob/' + action
+    return client._retry(lambda: client._request('POST' if body is not None else 'GET', path,
+        body=json.dumps(body).encode() if body is not None else None,
+        headers={'Content-Type': 'application/json'}), '请求逐图产物')
 
 
 def resume(cfg, lease, output, source):
@@ -98,6 +109,7 @@ def inspect(lease, output, source=None):
     resolutions = state(output).get('resolutions', [])
     decisions = {(r['image_id'], r['part']): r for r in resolutions}
     for index, row in enumerate(rows):
+        row = expand_exclusion(row)
         for part in ('tag', 'nl'):
             decision = decisions.get((row['image_id'], part))
             if decision and (decision['state'] == 'resolved' or float(row.get('ts') or 0) <= decision.get('received_at', decision['updated_at'])):
@@ -109,8 +121,15 @@ def inspect(lease, output, source=None):
     return source, digest.hexdigest(), expected, rows, normalized, report
 
 
-def prepare(lease, output, source=None):
+def prepare(lease, output, source=None, *, failure_reasons=None):
     source, digest, expected, rows, normalized, report = inspect(lease, output, source)
+    if failure_reasons is not None:
+        from collections import Counter
+        for part in ('tag', 'nl'):
+            if report['parts'][part]['failed']:
+                reasons = Counter(v['reason'] for row in normalized
+                                  if (v := row['outcomes'].get(part)) and v['status'] == 'failed')
+                failure_reasons[part] = reasons.most_common(3)
     stem = shard_stem(lease['package'])
     # 固定文件完整覆盖本次快照；原业务产物保留。
     path = output / f"artifacts-{stem}-delivery.jsonl"

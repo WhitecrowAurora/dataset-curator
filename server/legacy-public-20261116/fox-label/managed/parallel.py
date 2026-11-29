@@ -19,12 +19,12 @@ def sources(c,session,device,package):
         row=c.execute("SELECT actor FROM managed_commands WHERE session_id=? AND action='configure'"
                       " AND status='applied' AND json_type(config,?) IS NOT NULL ORDER BY seq DESC LIMIT 1",
                       (session['session_id'],'$.'+key)).fetchone()
-        result[key]={'value':cfg[key], 'source':'预派单' if key in expected else
+        result[key]={'value':cfg[key], 'source':'调度建议' if key in expected else
                      ('预派单（上次调整）' if row['actor']=='preassignment' else '管理员远程调整') if row else '本机配置'}
         warnings = []
         if key in expected and expected[key] != cfg[key]:
-            result[key]['source'] = '本机配置（预派建议尚未应用）'
-            warnings.append(f'预派建议 {expected[key]}，当前配置 {cfg[key] or "自动"}；不影响接单')
+            result[key]['source'] = '本机配置（调度建议尚未应用）'
+            warnings.append(f'调度建议 {expected[key]}，当前配置 {cfg[key] or "自动"}；不影响接单')
         actual = resolved.get(key)
         if cfg[key] and actual is not None and actual != cfg[key]:
             warnings.append(f'配置 {cfg[key]}，本机实际使用 {actual}；按本机能力执行')
@@ -44,6 +44,13 @@ def required(c,device,package):
         value=json.loads(row['config'] or '{}').get(FIELDS[row['part']])
         if value:
             result[FIELDS[row['part']]]=value
+    from scheduling.repository_settings import configurations
+    expected = configurations(c).get(package['repo'], {})
+    parts = package.get('dispatch_parts', json.loads(package.get('parts_json', '["tag","nl"]')))
+    for part in parts:
+        key = FIELDS[part]
+        if expected.get(key):
+            result[key] = expected[key]
     return result
 
 

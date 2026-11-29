@@ -5,6 +5,7 @@ import { useFolderPicker } from '../FolderPicker'
 import type { SetupData, SetupDraft } from '../../lib/setup'
 import { localServiceSettings, setupFieldErrors } from '../../lib/setup'
 import { FieldNotice } from '../ui/FieldNotice'
+import { TORII_MODEL } from '../../lib/nlEngines'
 
 export function Field({ label, hint, error, children }: { label: string; hint?: string; error?: string; children: ReactNode }) {
   return <div className="space-y-2"><div className="text-sm font-medium text-lx">{label}</div>
@@ -18,6 +19,8 @@ export function SetupFields({ step, data, value: d, onChange, secret, onSecret }
   const put = <K extends keyof SetupDraft>(key: K, value: SetupDraft[K]) => onChange({ ...d, [key]: value })
   const folder = useFolderPicker()
   const errors = setupFieldErrors(d, step)
+  const vllmReady = data.options.engines.includes('vllm')
+  const vllmInstallable = data.options.engine_status?.vllm?.installable
   const input = (key: 'url' | 'servedName' | 'server' | 'userId' | 'proxy', label: string, placeholder?: string) =>
     <input className="lx-input" aria-label={label} aria-invalid={Boolean(errors[key])} value={d[key]} placeholder={placeholder}
       onChange={(e) => put(key, e.target.value)} />
@@ -30,12 +33,12 @@ export function SetupFields({ step, data, value: d, onChange, secret, onSecret }
     </div></Field>
   return <div className="space-y-6">
     {step === 0 && <>
-      <Field label="下载源" hint="受限模型建议使用官方源；留空沿用环境设置。">
+      <Field label="下载源" hint="留空沿用环境设置">
         <input className="lx-input" aria-label="下载源" list="setup-endpoints" value={d.endpoint}
           placeholder="https://huggingface.co" onChange={(e) => put('endpoint', e.target.value)} />
         <datalist id="setup-endpoints"><option value="https://huggingface.co" /><option value="https://hf-mirror.com" /></datalist>
       </Field>
-      <Field label="下载代理" hint="模型与分片共用；留空直连。">
+      <Field label="下载代理">
         {input('proxy', '下载代理', 'http://127.0.0.1:7890')}
       </Field>
     </>}
@@ -45,11 +48,14 @@ export function SetupFields({ step, data, value: d, onChange, secret, onSecret }
           backend: mode === 'tag' && d.backend === 'none' ? data.catalog.tag[0]?.backend ?? 'wd-eva02' : d.backend })}
         renderLabel={(v) => ({ both: 'TAG + NL', tag: 'TAG', nl: 'NL' })[v]} />
       </Field>
-      {d.mode !== 'tag' && <Field label="NL 引擎" hint="Windows 本机推荐 llama.cpp；vLLM 需要 Linux 或 WSL 环境。">
+      {d.mode !== 'tag' && <Field label="NL 引擎" hint={vllmReady ? undefined : vllmInstallable
+        ? '选用 vLLM 后，向导会安装 vLLM 及其配套的 PyTorch 依赖。'
+        : data.options.engine_status?.vllm?.reason.split('\n')[0] || '本机 vLLM 不可用。'}>
         <ChoiceGrid options={['llamacpp', 'vllm', 'native', 'existing'] as const} value={d.engine} ariaLabel="自然语言后端"
-          optionDisabled={(v) => v === 'vllm' && !data.options.engines.includes('vllm')}
+          optionDisabled={(v) => v === 'vllm' && !vllmReady && !vllmInstallable}
           onChange={(engine) => onChange({ ...d, engine, precision: engine === 'vllm' ? 'bf16' : 'q6',
             ...(engine !== 'existing' ? localServiceSettings(d.url, d.servedName) : {}),
+            model: engine === 'vllm' && d.model === TORII_MODEL ? data.catalog.vlm[0]?.key ?? '' : d.model,
             nlDevice: engine === 'vllm' && d.nlDevice === 'cpu' ? 'auto' : d.nlDevice })}
           renderLabel={(v) => ({ llamacpp: 'llama.cpp', vllm: 'vLLM', native: 'lulynx', existing: '已有服务' })[v]} />
       </Field>}
@@ -67,14 +73,11 @@ export function SetupFields({ step, data, value: d, onChange, secret, onSecret }
         <Field label="调度中心地址" error={errors.server}>{input('server', '调度中心地址', 'https://调度中心地址')}</Field>
         <div className="grid gap-4 sm:grid-cols-2">
           <Field label="用户 ID" error={errors.userId}>{input('userId', '用户 ID')}</Field>
-          <Field label="连接密钥" hint="管理员提供的签发密钥；已有连接可留空。">
+          <Field label="连接密钥" hint="已有连接可留空">
             <input className="lx-input" aria-label="连接密钥" type="password" autoComplete="off"
               value={secret} onChange={(e) => onSecret(e.target.value)} />
           </Field>
         </div>
-        <Field label="调度方式"><ChoiceGrid options={['active', 'passive'] as const} value={d.hosting}
-          ariaLabel="调度方式" className="grid-cols-2" onChange={(v) => put('hosting', v)}
-          renderLabel={(v) => v === 'active' ? '主动模式' : '被动模式'} /></Field>
       </> : <>{directory('input', '素材目录')}
         <Field label="打标产物格式"><select className="lx-select" aria-label="打标产物格式"
           value={d.artifactFormat} onChange={(e) => put('artifactFormat', e.target.value)}>
@@ -83,10 +86,9 @@ export function SetupFields({ step, data, value: d, onChange, secret, onSecret }
         <Field label="封包格式"><ChoiceGrid options={['parquet', 'webdataset', 'zip'] as const}
           value={d.packFormat} ariaLabel="封包格式" onChange={(v) => put('packFormat', v)} /></Field>
       </>}
-      {directory('output', '产物目录', '打标结果保存位置；调度模式还用于分片工作目录。')}
+      {directory('output', '产物目录')}
       {d.usage === 'center' && <div className="space-y-3 border-t border-lx pt-4">
         <ToggleRow label="自动回传" checked={d.autoUpload} onChange={(v) => put('autoUpload', v)} />
-        <ToggleRow label="等待派工" checked={d.wait} onChange={(v) => put('wait', v)} />
         <ToggleRow label="启动时恢复" checked={d.resume} onChange={(v) => put('resume', v)} />
       </div>}
     </>}

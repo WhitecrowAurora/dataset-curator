@@ -81,6 +81,36 @@ body {
   animation: lx-page-enter-kf var(--lx-duration-normal) var(--lx-ease-spring) both;
 }
 
+@keyframes lx-soft-reveal-kf {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.lx-reveal {
+  animation: lx-soft-reveal-kf var(--lx-duration-normal) var(--lx-ease-spring) both;
+}
+
+@keyframes lx-live-pulse-kf {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.85);
+  }
+}
+
+.lx-live-dot {
+  animation: lx-live-pulse-kf 1.8s ease-in-out infinite;
+}
+
 /* ===========================================================================
    组件层
    =========================================================================== */
@@ -339,6 +369,8 @@ body {
     transition-duration: 0.01ms !important;
   }
   .lx-page-enter,
+  .lx-reveal,
+  .lx-live-dot,
   .lx-form-panel:not([hidden]) {
     animation: none;
   }

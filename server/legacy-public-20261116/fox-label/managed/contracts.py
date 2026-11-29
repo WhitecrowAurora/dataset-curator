@@ -124,7 +124,13 @@ def report(body):
     if not isinstance(engines, list):
         raise ManagedError("引擎能力格式不正确")
     clean["engines"] = [x for x in engines if x in ("llamacpp", "vllm", "native")]
-    clean["actions"] = [x for x in caps.get("actions", []) if x in ("configure", "probe", "force_continue")]
+    clean["actions"] = [x for x in caps.get("actions", []) if x in ("configure", "probe", "force_continue", "artist_review")]
+    for key in ('nl_language_plan_v1', 'nl_language_plan_v2'):
+        if key not in caps:
+            continue
+        if type(caps[key]) is not bool:
+            raise ManagedError('语言配比能力必须为布尔值')
+        clean[key] = caps[key]
     if 'remote_concurrency' in caps:
         value=caps['remote_concurrency']
         if not isinstance(value,dict) or set(value)-{'concurrency','tag_batch'} or any(type(v) is not bool for v in value.values()):
@@ -138,4 +144,4 @@ def report(body):
                               for engine, value in status.items()
                               if engine in ("llamacpp", "vllm", "native") and isinstance(value, dict)}
     return session, seq, public({k: state[k] for k in
-        ("status", "running", "preparing", "message", "error", "last_rc", "progress", "telemetry", "resolved", "probe", "pending_action", "history_running", "history_status", "history_message", "history_only", "execution_limit") if k in state}), clean, results
+        ("status", "running", "preparing", "message", "error", "last_rc", "progress", "telemetry", "resolved", "probe", "pending_action", "history_running", "history_status", "history_message", "history_only", "execution_limit", "artist_review") if k in state}), clean, results

@@ -12,6 +12,7 @@ import httpx
 from ...storage.atomic import write_bytes
 from ...center_runtime.network import httpx_options
 from .config import REMOTE_FIELDS, REPORT_FIELDS, execution_config
+from .connection import ConnectionHealth
 
 PROTOCOL_VERSION = 1
 POLL_PATH = "/api/v1/managed/poll"
@@ -53,6 +54,7 @@ class ManagedSession:
         self._start_generation = 0
         self.run_id = uuid.uuid4().hex
         self.failures = 0
+        self.connection = ConnectionHealth()
         self.path = center.dir / ("history-managed-results.json" if history_only else "managed-results.json")
         self.restored = False
         self.identity_key = hashlib.sha256(json.dumps(self.identity, sort_keys=True).encode()).hexdigest()
@@ -90,13 +92,20 @@ class ManagedSession:
             ensure_ascii=False).encode('utf-8'))
 
     def snapshot(self):
+        connection = self.connection.snapshot(next_poll=self.next_poll,
+                                              in_flight=getattr(self.center.runtime, '_polling', False))
+        if self.closed:
+            connection.update(status='released', label='已退出托管', tone='neutral', next_in=None, in_flight=False, error='')
         return {"session_id": self.id, "status": self.status, "error": self.error,
+                "connection": connection,
                 "waiting_reason": self.waiting_reason,
                 "automation": self.automation,
                 "start_pending": self.start_requested, "start_intent": self.start_intent,
                 "last_seq": self.last_seq, "results": self.results[-8:]}
 
     def request_start(self, *, force=False):
+        from .artist_review import retry_automatic
+        retry_automatic(self.center)
         with self.lock:
             self.start_requested = True
             self.start_intent = 'force_start' if force else 'start'
@@ -153,6 +162,7 @@ class ManagedSession:
         if response.status_code in (404, 405, 501):
             self.status = "unsupported"
             self.error = "调度中心尚不支持被动托管，等待服务端升级"
+            self.connection.unsupported(self.error)
             return []
         _check_response(response, self.center.credentials)
         data = response.json()
@@ -169,12 +179,11 @@ class ManagedSession:
                 self.restored = False
                 self._persist()
             self.center._push('[center] 原托管会话已退出，正在重新连接')
+            self._connected()
             return []
         commands = data.get("commands", [])
         if not isinstance(commands, list) or len(commands) > 16:
             raise ValueError("托管指令格式错误")
-        self.status, self.error = "online", ""
-        self.failures = 0
         self.waiting_reason = str(data.get("waiting_reason") or "")
         self.automation = data.get('automation') if isinstance(data.get('automation'), dict) else {}
         limit = self.automation.get('limit') or {}
@@ -191,7 +200,26 @@ class ManagedSession:
             self.center._push('[center] ' + ('强制继续' if start_intent == 'force_start' else '恢复接单')
                               + '已获中心确认：' + self.waiting_reason)
         self.center.history.update_reports(data.get('history_reports', []))
+        self._connected()
         return commands
+
+    def _connected(self):
+        self.status, self.error, self.failures = 'online', '', 0
+        if self.connection.success():
+            self.center._push('[center] 与调度中心的通信已恢复')
+
+    def failed(self, exc):
+        self.connection.failure(exc, self.center.credentials.redact)
+        self.error = self.connection.error
+        self.status = 'retrying' if self.connection.problem == 'network' else 'error'
+        self.failures += 1
+        self.next_poll = time.time() + min(30, 5 * 2 ** min(self.failures - 1, 3))
+        self.connection_notice()
+
+    def connection_notice(self):
+        message = self.connection.notice()
+        if message:
+            self.center._push('[center] ' + message)
 
     def validate(self, command):
         if not isinstance(command, dict) or not isinstance(command.get("id"), str) or not command["id"]:
@@ -208,10 +236,16 @@ class ManagedSession:
         if any(r["id"] == command["id"] for r in self.results):
             raise ValueError("指令 id 不能复用")
         action = command.get("action")
-        if action not in ("start", "stop", "check", "configure", "probe"):
+        if action not in ("start", "stop", "check", "configure", "probe", "artist_review"):
             raise ValueError("托管指令不支持这个操作")
         changes = command.get("config") or {}
         if command.get('canceled') is True:
+            return action, changes
+        if action == 'artist_review':
+            if (not isinstance(changes, dict) or set(changes) != {'policy', 'lease_id'}
+                    or changes.get('policy') not in ('ignore', 'force')
+                    or not isinstance(changes.get('lease_id'), str) or not changes['lease_id']):
+                raise ValueError('画师冲突处理指令格式不正确')
             return action, changes
         if action == "check":
             required = {"check_id", "candidate_id", "repo", "package", "size", "sha256"}

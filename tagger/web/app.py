@@ -232,6 +232,7 @@ class JobRequest(BaseModel):
     # 画师名写进 .tag 串开头。与上一项分开：NL 与 TAG 是两条训练输入，
     # 只想要其一的场景绑成一个开关就没法表达。
     artist_inject_tags: bool = True
+    artist_force: bool = False
     # 画师对照表：单 parquet / 分片目录 / hf://datasets/<repo>/<文件或目录>。
     # 空 = 跟 tiers.yaml 的 artist.table 走。
     artist_table: str = ""
@@ -541,6 +542,10 @@ class CenterRunRequest(CenterExecutionPatch):
     hf_token: str | None = None
     remember_hf: bool | None = None
     auto_upload: bool | None = None
+    guard: bool | None = None
+    guard_policy: dict[str, float] | None = None
+    ignore_artist_conflicts: bool | None = None
+    artist_conflict_policy: Literal["force", "pause", "ignore"] | None = None
 
 
 # ---------------------------------------------------------------- 环境信息
@@ -692,6 +697,14 @@ def _defaults() -> dict:
         for key, spec in raw_models.items()
         if isinstance(spec, dict)
     ]
+    from .torii_service import model_entry
+    torii = model_entry()
+    vllm_models.append({
+        "key": torii["key"], "path": torii["model_path"], "precision": "q6",
+        "family": "qwen3.5", "tier": "", "note": torii["note"],
+        "exists": torii["ready"], "ready": torii["ready"], "raw_ready": False,
+        "gguf_ready": list(torii["gguf_quants"]),
+    })
     # 分档决定 max_model_len / max_num_seqs / 支持的精度，和"用哪套权重"是两个
     # 正交的轴：24G 卡上想跑 4B 也可以强行留在 low-16g（上下文更短、KV 更省）。
     vllm_tiers = [
@@ -1073,21 +1086,22 @@ def _list_dirs(path: Path, exts: tuple[str, ...] = ()) -> dict:
     dirs = []
     zips = []
     files = []
+    own = 0
     want = {e.lower().lstrip(".") for e in exts}
     for entry in entries:
+        if entry.suffix.lower() in EXTS:
+            own += 1
         if entry.name.startswith((".", "$")):
             continue
         if entry.is_dir():
             images = 0
-            try:
-                images = sum(1 for p in entry.glob("*") if p.suffix.lower() in EXTS)
-            except OSError:
-                images = 0
             inner_zips = 0
             try:
-                inner_zips = sum(1 for p in entry.glob("*")
-                                 if container_kind(p.name))
+                for p in entry.glob("*"):
+                    images += p.suffix.lower() in EXTS
+                    inner_zips += bool(container_kind(p.name))
             except OSError:
+                images = 0
                 inner_zips = 0
             dirs.append({"name": entry.name, "path": str(entry), "images": images,
                          "zips": inner_zips})
@@ -1103,11 +1117,6 @@ def _list_dirs(path: Path, exts: tuple[str, ...] = ()) -> dict:
             except OSError:
                 size = 0
             files.append({"name": entry.name, "path": str(entry), "bytes": size})
-    own = 0
-    try:
-        own = sum(1 for p in path.glob("*") if p.suffix.lower() in EXTS)
-    except OSError:
-        own = 0
     return {
         "path": str(path),
         "parent": str(path.parent) if path.parent != path else "",
@@ -1391,6 +1400,8 @@ def create_app(*, ui_dist: Path | None = None) -> FastAPI:
     app.include_router(conflict_learning_router)
     from .result_review import router as result_review_router
     app.include_router(result_review_router)
+    from .admin_review import router as admin_review_router
+    app.include_router(admin_review_router)
     from .tools import router as tools_router
     app.include_router(tools_router)
     dist = Path(ui_dist) if ui_dist else DIST_DIR
@@ -1925,9 +1936,8 @@ def create_app(*, ui_dist: Path | None = None) -> FastAPI:
         status = job.status
         failed = load_failed_ids(out_dir / "failures.jsonl")
         excused = load_excused_ids(out_dir / "excused.jsonl")
-        todo = failed.keys() - excused
         return {"failed": len(failed), "excused": len(excused),
-                "todo": len(todo), "out_dir": str(out_dir), "status": status}
+                "todo": len(failed), "out_dir": str(out_dir), "status": status}
 
     @app.post("/api/jobs/{job_id}/retry-failed", status_code=202)
     def retry_failed_job(job_id: str) -> dict:
@@ -3217,6 +3227,10 @@ def create_app(*, ui_dist: Path | None = None) -> FastAPI:
     app.include_router(center_workspace_router(CENTER))
     from .center_runtime.history import router as center_history_router
     app.include_router(center_history_router(CENTER))
+    from .center_runtime.artist_review import router as artist_review_router
+    app.include_router(artist_review_router(CENTER))
+    from .live_duty import router as live_duty_router
+    app.include_router(live_duty_router(CENTER, MANAGER))
 
     @app.get("/api/center")
     def center_state() -> dict:

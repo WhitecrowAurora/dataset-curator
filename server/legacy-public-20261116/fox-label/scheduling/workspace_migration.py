@@ -11,7 +11,7 @@ def merge(c, dispatch, source_id, target_id):
     source, target = (dispatch.ws_get(c, key) for key in (source_id, target_id))
     if not source['repos'] or source['repos'] != target['repos']:
         raise ValueError('只能直接合并仓库范围和排序相同的旧工作区')
-    for field in ('allocation_mode', 'allow_manual_claim', 'preassignment_template', 'preassignment_last'):
+    for field in ('allocation_mode', 'dispatch_mode', 'allow_manual_claim', 'preassignment_template', 'preassignment_last'):
         if source[field] != target[field]:
             raise ValueError('工作区派单设置不同，请先明确保留哪份配置：' + field)
     # 已导出分派表的工作区参与指纹；离线导入预览也按原工作区核验。

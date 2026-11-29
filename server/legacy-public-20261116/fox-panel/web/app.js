@@ -2040,6 +2040,8 @@ function buildStat(item) {
 }
 
 function loadOverview() {
+  if (window.FoxImageStatistics) window.FoxImageStatistics.load(api);
+  if (window.FoxNlLanguage) window.FoxNlLanguage.load(api, writeRequest, writeOn);
   var seq = ++state.summarySeq;
   var stats = $("#ov-stats");
   var repoBox = $("#ov-repo");
@@ -2713,6 +2715,7 @@ function setPager(prefix, slice) {
 
 /* ------------------------------------------------------------------ 设备 */
 function loadDevices() {
+  if (window.foxClientVersions) window.foxClientVersions(api, Boolean(state.devDetailId));
   var seq = ++state.summarySeq;
   var devBox = $("#dev-wrap");
   var leaseBox = $("#lease-wrap");
@@ -4671,6 +4674,39 @@ function loadSettingsRepos() {
   });
 }
 
+function repoMonitorScope(row) {
+  var labels = { both: "TAG + NL", tag: "仅 TAG", nl: "仅 NL" };
+  var mode = row.monitor_mode;
+  if (!mode || !writeOn()) return td("公开统计范围", labels[mode] || null);
+  var cell = el("td", { dataset: { label: "公开统计范围" } });
+  var field = el("span", { class: "fp-field" });
+  var select = el("select", { "aria-label": row.repo + "的公开统计范围" });
+  Object.keys(labels).forEach(function (key) {
+    select.appendChild(el("option", { value: key, text: labels[key] }));
+  });
+  select.value = mode;
+  select.addEventListener("change", async function () {
+    select.disabled = true;
+    try {
+      var result = await writeRequest("/api/scheduling", {
+        action: "repository_settings", operation: "monitor", repo: row.repo, mode: select.value
+      });
+      if (!result.ok) throw new Error(result.body.error || "公开统计范围保存失败");
+      mode = result.body.monitor_mode;
+      row.monitor_mode = mode;
+      toast("success", "公开统计范围已保存");
+    } catch (error) {
+      toast("error", error.message);
+    } finally {
+      select.value = mode;
+      select.disabled = !writeOn();
+    }
+  });
+  field.appendChild(select);
+  cell.appendChild(field);
+  return cell;
+}
+
 function renderSettingsRepos(d) {
   var box = $("#settings-repos");
   if (!box) return;
@@ -4684,6 +4720,7 @@ function renderSettingsRepos(d) {
     { label: T.col.repo, cls: "fp-col-first" },
     { label: T.col.type },
     { label: T.col.enabled },
+    { label: "公开统计范围" },
     { label: T.col.packages, cls: "fp-align-right" },
     { label: T.col.claimedCount, cls: "fp-align-right" },
     { label: T.col.openLeases, cls: "fp-align-right" },
@@ -4701,6 +4738,7 @@ function renderSettingsRepos(d) {
     badge.appendChild(el("span", { text: r.enabled ? T.misc.enabled : T.misc.disabled }));
     cell.appendChild(badge);
     tr.appendChild(cell);
+    tr.appendChild(repoMonitorScope(r));
     tr.appendChild(td(T.col.packages, fmtNum(r.packages), { cls: "fp-align-right is-num" }));
     tr.appendChild(td(T.col.claimedCount, fmtNum(r.claimed), { cls: "fp-align-right is-num" }));
     tr.appendChild(td(T.col.openLeases, fmtNum(r.open_leases), { cls: "fp-align-right is-num" }));

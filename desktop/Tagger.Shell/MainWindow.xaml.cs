@@ -18,6 +18,9 @@ public partial class MainWindow : Window
     private bool _webViewReady;
     private bool _booting;
     private bool _reallyClose;
+    private bool _closingPrompt;
+    private bool _trayExit;
+    private readonly TrayLifetime _tray;
     private readonly WebViewSession _browser;
     private readonly CancellationTokenSource _lifetime = new();
 
@@ -33,6 +36,7 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        _tray = new TrayLifetime(this, ExitFromTray);
         _browser = new WebViewSession(WebHost);
         Loaded += OnLoaded;
         Closing += OnClosing;
@@ -382,6 +386,12 @@ public partial class MainWindow : Window
 
     // ---- 收尾
 
+    private void ExitFromTray()
+    {
+        _trayExit = true;
+        Close();
+    }
+
     private async void OnClosing(object? sender, CancelEventArgs e)
     {
         // 第一次关闭：先拦下，把 Python 进程树收干净，再走正常关闭流程。
@@ -394,22 +404,19 @@ public partial class MainWindow : Window
         // 同步返回时读取 e.Cancel 的，一旦先 await，窗口就已经关掉了，
         // 后面再拦也没用（对话框根本来不及出现）。
         e.Cancel = true;
-
-        // 正在打标时关窗会杀掉后端进程。产物是原子落盘的、重跑会跳过已完成，
-        // 所以不算数据损失，但用户可能只是手滑——问一句比自己承担便宜。
-        if (await IsJobRunningAsync())
+        if (_closingPrompt) return;
+        _closingPrompt = true;
+        await Dispatcher.Yield(DispatcherPriority.Normal);
+        try
         {
-            var answer = MessageBox.Show(
-                this,
-                "还有任务正在打标。\n\n关闭窗口会中断它（已完成的图都已落盘，重新开始会跳过）。\n确定要关闭吗？",
-                "任务进行中",
-                MessageBoxButton.YesNo,
-                MessageBoxImage.Warning,
-                MessageBoxResult.No);
-            if (answer != MessageBoxResult.Yes) return;   // 已经取消过，窗口留着
+            var choice = _trayExit ? "exit" : TrayLifetime.Choose(this, await IsJobRunningAsync());
+            if (choice == "tray") { _tray.Hide(); return; }
+            if (choice != "exit") return;
         }
+        finally { _closingPrompt = false; }
 
         _reallyClose = true;
+        _tray.Dispose();
         _lifetime.Cancel();
 
         // 安装跑到一半关窗 = 用户主动放弃。取消后子进程树会被收掉，

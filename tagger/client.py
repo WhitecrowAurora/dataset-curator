@@ -63,6 +63,7 @@ import httpx
 
 from . import artist_phrase
 from . import artist_templates
+from .artist_reinject import force_body, force_tags
 from . import nl_api
 from .artist import ArtistRule, ArtistTable, format_tag, inject_into_caption
 from .caption_text import tidy_caption
@@ -70,7 +71,7 @@ from .config import ConfigError, OpsConfig, OutputSpec, parse_caption_chars
 from .cpu_tagger import (TagBackend, TagPrediction, TaggerUnavailable,
                          build_tag_backends, resolve_devices)
 from .distribute import read_shard_manifest
-from .guard import ResourceGuard
+from .guard import ResourceGuard, resolve_guard_policy
 from .naming import annotation_name, normalize_ext
 from .netutil import trust_env_for
 from .prompt_rules import artist_rules, rules_for
@@ -78,6 +79,7 @@ from .prompt_rules import dense as _dense_caption
 from .quality import QualityGate, QualityPolicy, looks_like_refusal
 from .result_cache import ResultCache
 from .schema import Annotation, QC
+from .storage.archives import IndexedTarFile
 from .tag_categories import group_tags, render_groups
 
 # prompt 只有一份，不设版本号。溯源靠 `prompt_sha`（见 _tag_payload）：它是
@@ -476,12 +478,13 @@ class InferenceError(Exception):
 
     def __init__(self, message: str, *, retryable: bool = True,
                  fatal: bool = False, retry_after: float | None = None,
-                 status: int | None = None):
+                 status: int | None = None, model_output: bool = False):
         super().__init__(message)
         self.retryable = retryable
         self.fatal = fatal
         self.retry_after = retry_after
         self.status = status
+        self.model_output = model_output
 
 
 class Stopped(Exception):
@@ -611,6 +614,7 @@ class Outcome:
     # 失败原因属于配置错误（密钥/模型名/地址）时置位：上层据此熔断整批，
     # 否则一个错 key 会让 30 万张逐张演一遍同样的失败。
     fatal: bool = False
+    model_output_failure: bool = False
     # 这条是结果缓存命中得来的：没花 GPU。产物照写，provenance 里会标 cache_hit。
     cached: bool = False
     # 第几个推理槽（多卡时 = 第几张卡）。-1 = 单服务模式。
@@ -828,7 +832,7 @@ class ShardReader:
         self._lock = threading.Lock()
         for s in shards:
             if s.lower().endswith((".tar", ".tar.gz", ".tgz")):
-                self._handles[s] = tarfile.open(s, "r:*")
+                self._handles[s] = IndexedTarFile.open(s, "r:*")
                 self._kinds[s] = "tar"
             else:
                 self._handles[s] = zipfile.ZipFile(s, "r")
@@ -1030,6 +1034,8 @@ class TaggerClient:
         on_part: Callable[[str, TaskRow], None] | None = None,
         hair_batch=None,
         caption_format="",
+        language_choices=None,
+        nl_language="",
     ):
         # 推理来源："" = 本机/自建（OpenAI 兼容 + 环境指纹）；
         # openai / anthropic = 外部 API。方言差异全在 nl_api，这里只记下来。
@@ -1041,6 +1047,8 @@ class TaggerClient:
         self.on_part = on_part
         self.hair_batch = hair_batch
         self.caption_format = caption_format
+        self.language_choices = language_choices if output.wants_nl else None
+        self.nl_language = nl_language
         self.temperature = temperature
         self.top_p = top_p
         self.max_tokens = max_tokens
@@ -1050,7 +1058,6 @@ class TaggerClient:
         self.max_attempts = max_attempts
         # 这一趟是不是"重试失败项"。只影响一件事：失败时判成 excused（剔除）
         # 还是普通 failed（下次还会做）。由 run_client 按 only_failed 置位。
-        self._retrying_failed = False
         self.gate = gate
         self.prov_base = prov_base
         self.artist_rule = artist_rule
@@ -1079,7 +1086,12 @@ class TaggerClient:
         # system 那句话同理：文件里写了就用文件的，否则用内置那份。
         self.system = system_text or SYSTEM_PROMPT
         from .inference.torii_caption import is_torii
-        if (caption_format == "torii" or is_torii(model_name)) and output.wants_nl and not self.provider:
+        self._torii_caption = (caption_format == "torii" or is_torii(model_name)) and output.wants_nl and not self.provider
+        if self.language_choices is not None and self.language_choices.plan is not None:
+            caption_zh_ratio = 0 if nl_language == "en" else self.language_choices.plan["zh_ratio"]
+        if self._torii_caption:
+            if self.language_choices is not None and self.language_choices.plan is not None and caption_zh_ratio > 0:
+                raise ConfigError("ToriiGate-0.5 仅支持英文描述，不能执行含中文的中心 NL 语言计划；请使用支持中文的模型")
             from .hair_color.vlm import TORII_SYSTEM
             from .inference.torii_caption import caption_prompt
             self.prompt, self.system = caption_prompt(), TORII_SYSTEM
@@ -1088,20 +1100,24 @@ class TaggerClient:
         # 中文变体：只在真要产 NL、且没被整段替换时才生成。
         # 默认 0 = 全英文，历史行为不变；要多少由上层（JobSpec）传下来。
         self.caption_zh_ratio = max(0.0, min(1.0, float(caption_zh_ratio or 0.0)))
+        zh_on = (self.caption_zh_ratio > 0 or self.language_choices is not None) and not self._torii_caption
         if prompt_zh_text:
             # 文件自带中文版：比例 > 0 才用；没写就不出中文——不能拿内置中文版
             # 去配自定义英文版，两边要求不同，出来的数据没法一起用。
             self._prompt_zh_is_custom = True
             self.prompt_zh = (prompt_zh_text
-                              if self.caption_zh_ratio > 0 and output.wants_nl
+                              if zh_on and output.wants_nl
                               else "")
         else:
             self._prompt_zh_is_custom = False
             self.prompt_zh = (
                 _prompt_for(output, zh=True)
-                if self.caption_zh_ratio > 0 and not prompt_text and output.wants_nl
+                if zh_on and not prompt_text and output.wants_nl
                 else ""
             )
+        if (nl_language != "en" and self.language_choices is not None and self.language_choices.plan is not None
+                and self.language_choices.plan["zh_ratio"] > 0 and not self._torii_caption and not self.prompt_zh):
+            raise ConfigError("中心 NL 语言计划需要中文提示词；当前自定义提示词缺少 prompt_zh")
         # 截断重打用的"不复述小字"版指令。主指令是自定义 prompt（整段替换）
         # 时不生成——往里插规则会让操作者看到的文字与实际发出去的不符。
         #
@@ -1114,7 +1130,6 @@ class TaggerClient:
         self._dense_prompt = ""
         self._dense_prompt_zh = ""
         if not prompt_text and output.wants_nl:
-            zh_on = self.caption_zh_ratio > 0
             cap_en = bool(output.dense_retry_rules) and bool(_dense_caption(False))
             cap_zh = zh_on and bool(output.dense_retry_rules) and bool(_dense_caption(True))
             if cap_en or output.dense_retry_tag_max:
@@ -1257,6 +1272,15 @@ class TaggerClient:
                             if self.tag_backend is not None else None),
             "gate": self._policy_fingerprint(),
         }
+        from .inference.torii_caption import is_torii
+        if (not self.provider and self.output.wants_nl
+                and (self.caption_format == "torii" or is_torii(self.model_name))):
+            # 旧缓存曾把水印字段拼入正文，使用新转换规则后重新生成。
+            parts["torii_caption"] = 2
+            if self.prov_base.get("engine") == "llamacpp":
+                parts["torii_json_schema"] = 1
+        if self.artist_rule.force_inject:
+            parts["artist_force"] = True
         raw = json.dumps(parts, sort_keys=True, default=str)
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
@@ -1316,6 +1340,10 @@ class TaggerClient:
             # 缓存保存的是回填后的正文。残留占位符或已有画师诊断必须重算。
             if not caption or artist_flags or _PLACEHOLDER_ANY.search(caption):
                 return None
+            if self.nl_language:
+                from .center_runtime.nl_language import matches_caption
+                if not matches_caption(caption, self.nl_language):
+                    return None
             verdict = SimpleNamespace(score=float(nl_rec.get("score") or 0.0),
                                       reasons=list(nl_rec.get("reasons") or []))
             nl_payload = self._nl_payload(
@@ -1554,6 +1582,12 @@ class TaggerClient:
         参考 tag 段接在末尾：它跟着这张图走，同一张图重试时必须是同一段
         （重试换成另一套 tag 等于换了一道题）。
         """
+        if self.language_choices is not None:
+            selected = self.language_choices.choose(task.image_id)
+            if self._torii_caption and selected == "zh":
+                raise ConfigError("此图片此前选择中文；ToriiGate-0.5 仅支持英文，请使用支持中文的模型续做")
+            if selected == "zh" and not self.prompt_zh:
+                raise ConfigError("此图片选择中文，但当前自定义提示词缺少 prompt_zh；请补充中文版后续做")
         zh = self._wants_zh(task)
         base = self.prompt_zh if zh else self.prompt
         return base + self._artist_prompt_block(task) + _media_block(
@@ -1681,7 +1715,7 @@ class TaggerClient:
     def _wants_zh(self, task: TaskRow) -> bool:
         """这张图出中文还是英文。
 
-        ★必须是纯函数：选指令（`_prompt_for_task`）和写产物（`_annotation_meta`）
+        只读选择：选指令（`_prompt_for_task`）和写产物（`_annotation_meta`）
         两处都要调它。分成两份实现就会出现"正文写的是中文、字段记的是 en"——
         而这类错在抽查里几乎发现不了，只能靠字段对账。
 
@@ -1695,6 +1729,10 @@ class TaggerClient:
         """
         if not self.prompt_zh:
             return False
+        if self.language_choices is not None:
+            language = self.language_choices.language(task.image_id)
+            if language is not None:
+                return language == "zh"
         source = task.shard or ""
         digest = hashlib.sha256(
             f"{source}:{task.image_id}:{self.seed}".encode("utf-8")).digest()
@@ -1719,16 +1757,18 @@ class TaggerClient:
         """
         base = self.prov_base
         rev = base.get("model_revision")
+        zh = self._wants_zh(task)
+        prompt = self.prompt_zh if zh else self.prompt
         return {
             **({"media": task.media, "media_route": task.media_route} if task.media_route else {}),
-            "caption_language": "zh" if self._wants_zh(task) else "en",
+            "caption_language": "zh" if zh else "en",
             "tags_original": list(task.ref_tags),
             "annotation_model": str(base.get("model_id") or "unknown"),
             # 规范 v0.2 §8 要这个字段。值改成"模型 revision + prompt 指纹"：
             # 没有版本号了，但这两段拼起来仍能唯一定位到"哪套模型、哪套指令"。
             "annotation_version": (
                 f"{rev or 'unknown'}+"
-                f"{hashlib.sha256(self.prompt.encode('utf-8')).hexdigest()[:12]}"),
+                f"{hashlib.sha256(prompt.encode('utf-8')).hexdigest()[:12]}"),
             "source_revision": task.source_revision or "",
         }
 
@@ -1765,7 +1805,7 @@ class TaggerClient:
             if torii:
                 if self.output.wants_tag and self.tag_backend is None:
                     raise ValueError("Torii 描述模式请配合 PixAI 等分类后端生成标签")
-                configure_payload(payload)
+                configure_payload(payload, engine=self.prov_base.get("engine", ""))
         except ValueError as exc:
             raise InferenceError(str(exc), retryable=False) from exc
         try:
@@ -1788,15 +1828,29 @@ class TaggerClient:
 
         try:
             body = r.json()
+        except ValueError as exc:
+            raise InferenceError("推理服务的 HTTP 响应不是有效 JSON") from exc
+        if not isinstance(body, dict) or body.get("error") or (
+                self.provider == "anthropic" and not isinstance(body.get("content"), list)):
+            raise InferenceError("推理服务未返回有效的模型回复")
+        try:
             text, prompt_tokens, tokens = nl_api.parse_response(self.provider, body)
-            if torii:
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+            raise InferenceError(f"响应结构不对: {type(exc).__name__}") from exc
+        if torii:
+            try:
                 if body["choices"][0].get("finish_reason") == "length":
                     raise ValueError("Torii 描述被截断")
                 from .inference.torii_caption import caption_text
                 text = "<CAPTION>" + caption_text(text) + "</CAPTION>"
-            return text, prompt_tokens, tokens
-        except (ValueError, KeyError, IndexError, TypeError) as exc:
-            raise InferenceError(f"响应结构不对: {type(exc).__name__}") from exc
+            except json.JSONDecodeError as exc:
+                raise InferenceError(
+                    f"模型返回的描述 JSON 无法解析（第 {exc.lineno} 行，第 {exc.colno} 列，{exc.msg}）",
+                    model_output=True) from exc
+            except (ValueError, IndexError) as exc:
+                raise InferenceError("Torii 描述为空或格式不完整" if isinstance(exc, IndexError) else str(exc),
+                                     model_output=True) from exc
+        return text, prompt_tokens, tokens
 
     def _target(self, escalate: bool) -> tuple[httpx.Client, str, str]:
         """这一轮该打哪个服务。升级没配置时永远回主服务。"""
@@ -2002,6 +2056,8 @@ class TaggerClient:
         # 占位符映射与 prompt 一起定死：重试重新编号会让回填串到别人身上。
         artist_names, task_prompt, artist_placeholders = (
             context or self._inference_context(task))
+        force_caption = (self.artist_rule.force_inject and self.artist_rule.inject_caption
+                         and artist_names and self._artist_names(task)[1] == "table")
         # 截断重打用的备用指令（没配 dense_retry_rules 时为 None）。
         dense_prompt = self._dense_prompt_for_task(task)
         prompt_swapped = 0
@@ -2013,6 +2069,7 @@ class TaggerClient:
         # 拒答被重打救回来之后 text 已经成了正常产出，事后再判会漏掉"它拒过"
         # 这个事实，而拒答计数是要上报的。
         refused_hit = False
+        service_error = False
         while True:
             attempts += 1
             try:
@@ -2025,6 +2082,7 @@ class TaggerClient:
                             image, temperature, task_prompt)
             except InferenceError as exc:
                 reasons = [str(exc)]
+                service_error |= not exc.model_output
                 if exc.status == 429:
                     rate_limited += 1
                 if exc.fatal:
@@ -2054,6 +2112,8 @@ class TaggerClient:
             # 的条目也一样记：那时正文里的下标只可能是模型自己编的）。
             artist_flags: list[str] = []
             if caption:
+                if force_caption:
+                    caption = force_body(caption)
                 if artist_names and artist_phrase.leaked_names(caption,
                                                               artist_names,
                                                               ignore_quoted=True):
@@ -2085,6 +2145,10 @@ class TaggerClient:
                 reasons.append("没有产出 tag")
             if want_nl and not caption:
                 reasons.append("没有产出 caption")
+            elif want_nl and self.nl_language:
+                from .center_runtime.nl_language import matches_caption
+                if not matches_caption(caption, self.nl_language):
+                    reasons.append("NL 正文语言与中心分配不符")
             # 截断单独判：用满 max_tokens 说明回复被砍断。文字密集的图上这条是
             # 真会触发的（包装小字成串，模型在 TAGS 段就写满了，caption 一个字
             # 都没出来）。上面两条拦不住——它要么非空、要么正好是空 caption。
@@ -2330,8 +2394,6 @@ class TaggerClient:
         # "是不是已经硬试过一次了"。没有它就只能去 error 串里找"疑似拒答"，
         # 那种判法改一个字文案就悄悄失效。
         #
-        # excused 只在这条路**是重试轮**（run_client 传了 only_failed）时才置位：
-        # 普通打标那趟失败就是失败，要留在 failures.jsonl 里等下次，不能直接判死。
         # refused 只看"这一轮真的拿到过文本"。inference 直接抛错（401/429/超时）
         # 时 text 根本没被赋过值，那时判 `looks_like_refusal(text or "")` 会
         # 触发 UnboundLocalError——把一次网络故障变成一条看不懂的崩溃。
@@ -2342,7 +2404,7 @@ class TaggerClient:
             attempts=attempts, tokens=tokens_total,
             prompt_tokens=prompt_total, rate_limited=rate_limited, fatal=fatal,
             refused=bool(refused_hit),
-            excused=bool(getattr(self, "_retrying_failed", False)),
+            model_output_failure=not service_error and not fatal,
         )
 
     # -------------------------------------------------------------- 产物
@@ -2428,7 +2490,9 @@ class TaggerClient:
             # 画师标签也进 tag 串，并且放最前：训练时 tag 是条件，
             # 只有写进文本才能把"这个作者的画风"绑到 @name 上，只放 JSON
             # 字段训练侧读不到。排在最前，下游靠 @ 前缀区分画师与普通 tag。
-            names = [fields["artist_tag"], *names]
+            names = (force_tags(names, fields["artist_tag"])
+                     if self.artist_rule.force_inject and fields.get("artist_source") == "table"
+                     else [fields["artist_tag"], *names])
         payload = {
             "image_id": task.image_id,
             # merge 读的就是这个字段，必须是逗号分隔的字符串
@@ -2487,6 +2551,8 @@ class TaggerClient:
         """
         if not fields.get("artist_tag") or not self.artist_rule.inject_caption:
             return caption
+        if self.artist_rule.force_inject and fields.get("artist_source") == "table":
+            caption = force_body(caption)
         if self.artist_rule.nl_style == "bare":
             return inject_into_caption(caption, fields["artist_tag"],
                                        self.artist_rule)
@@ -2506,7 +2572,9 @@ class TaggerClient:
         text = self._inject_artist_caption(caption, artist, task)
         training_tags = training_tags or task.training_tags
         if artist.get("artist_tag") and self.artist_rule.inject_tags:
-            training_tags = list(dict.fromkeys([artist["artist_tag"], *training_tags]))
+            training_tags = (force_tags(training_tags, artist["artist_tag"])
+                             if self.artist_rule.force_inject and artist.get("artist_source") == "table"
+                             else list(dict.fromkeys([artist["artist_tag"], *training_tags])))
         from .text_encoding.tokenizer import TrainingText
         counter = TrainingText()
         prefix = artist_templates.render(artist.get('artists') or [artist.get('artist','')],
@@ -2612,101 +2680,10 @@ def _hf_task(sample: dict, shard: str) -> TaskRow:
     )
 
 
-def load_failure_counts(path: Path | None) -> dict[str, int]:
-    """failures.jsonl 里每个 image_id 累计失败过几次。
-
-    这个数是**跨运行累计**的：每次失败都追加一行，重跑时先读旧账。
-    没有它的话，一张必然失败的图（坏文件、模型对它稳定吐空）会在每次
-    重跑时都重试 3 次再失败——3M 规模下这类样本的浪费是小时级的。
-    """
-    from .storage.collections import SpillMap
-    counts = SpillMap()
-    if path is None or not path.is_file():
-        return counts
-    try:
-        with path.open("r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                try:
-                    obj = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(obj, dict):
-                    continue
-                iid = str(obj.get("image_id") or "")
-                if iid:
-                    counts[iid] = counts.get(iid, 0) + 1
-    except OSError:
-        pass
-    return counts
-
-
 def load_failed_ids(path: Path | None) -> dict[str, dict]:
-    """failures.jsonl → {image_id: 最近一条记录}，只留**当前仍失败**的。
-
-    给「重试失败项」用：要重试的**是这些 id**，不是"整个分片再跑一遍"。
-    同一 id 失败过多次时保留最后一条（attempts 最大、错误最新），前面那些
-    是它越变越糟的过程，对决定"还试不试"没有帮助。
-
-    `resolved: true` 是冲销行：这张后来重试成功了（或被字节门槛判为跳过）。
-    failures.jsonl 是**追加账**，旧失败行不会删，所以必须按"最后一条"判状态；
-    最后一条是冲销就把它从待办里剔除，否则侧栏数字虚高、服务端 note 虚报，
-    「重试失败」还会把已经成功的图一遍遍捞回来重打。
-
-    读不出来（文件不存在 / 行坏了）就当空——重试是补救动作，不该因为账本
-    格式问题把整批任务拦下来。
-    """
-    out: dict[str, dict] = {}
-    if path is None or not path.is_file():
-        return out
-    try:
-        with path.open("r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                try:
-                    obj = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(obj, dict):
-                    continue
-                iid = str(obj.get("image_id") or "")
-                if iid:
-                    out[iid] = obj
-    except OSError:
-        pass
-    return {k: v for k, v in out.items() if not v.get("resolved")}
-
-
-def _unexcuse(path: Path, image_id: str) -> None:
-    """把一张图从 excused.jsonl 里删掉（重试后它成功了）。
-
-    为什么是整文件重写而不是 append 一条 "ok"：账本只回答一个问题——
-    "这张图现在还算不算坏样本"。留着历史会让每个读者都要自己算一遍
-    "后者是否推翻了前者"，而这个问题不该由读取方回答。
-
-    量很小（剔除了几十张，重试时更少），重写代价可以忽略。写坏的窗口用
-    `os.replace` 兜住：中途崩了旧的账本还在，不会留下半截文件。
-    """
-    try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return
-    kept = []
-    for line in lines:
-        try:
-            obj = json.loads(line)
-        except ValueError:
-            kept.append(line)          # 坏行原样留着，别替人删证据
-            continue
-        if isinstance(obj, dict) and str(obj.get("image_id") or "") == image_id:
-            continue
-        kept.append(line)
-    if len(kept) == len(lines):
-        return                          # 本来就不在账上，什么也不用做
-    try:
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
-        os.replace(tmp, path)
-    except OSError:
-        pass
+    """Summarize outstanding per-shard, per-output failures for the UI."""
+    from .inference.failure_ledger import outstanding
+    return {iid: row for (_, iid, _), row in outstanding(path).items()}
 
 
 def load_excused_ids(path: Path | None) -> set[str]:
@@ -2751,24 +2728,18 @@ def _already_done(client: TaggerClient, task: TaskRow, out_dir: Path, layout: st
     return (_existing_ok(tag_path, "tag") or _existing_ok(nl_path, "caption"))
 
 
-def _write_excluded_row(sink, task, kind: str, reason: str) -> None:
+def _write_excluded_row(sink, task, kind: str, reason: str, parts) -> None:
     """把"这张确定无产物"写进产物流（jsonl 才有；其它形态静默跳过）。
 
     为什么不用 sink.add(...)：tag/nl 传 None 会把它们序列化成空串，看起来
     像"跑过但什么都没写出来"，而空内容是失败信号不是结论。剔除记录必须
     带 excluded 标记，读侧才能把它和真正的空产出区分开。
 
-    落盘失败只告警：缺失一行剔除记录会让合并时多报一张缺失，但绝不该让
-    一张坏图的归档动作把整批打标打断。
     """
     fn = getattr(sink, "add_excluded", None)
     if fn is None:
         return                       # parquet / json 形态：没有承载位置
-    try:
-        fn(task.image_id, kind, reason or "", task.shard)
-    except Exception as exc:         # noqa: BLE001
-        print(f"[client][警告] 剔除记录写不进产物：{task.image_id}（{exc}）",
-              file=sys.stderr, flush=True)
+    fn(task.image_id, kind, reason, task.shard, parts=parts)
 
 
 def run_batch(
@@ -2784,7 +2755,6 @@ def run_batch(
     stats: ClientStats,
     failures: Path | None,
     verbose: bool,
-    fail_counts: dict[str, int] | None = None,
     max_failures: int = 0,
     stage_timer: StageTimer | None = None,
     sink=None,
@@ -2795,6 +2765,8 @@ def run_batch(
     clients: Sequence[TaggerClient] | None = None,
     work=None,
     retry_budget: int = 0,
+    retry_model_output: bool = False,
+    failure_ledger=None,
     only_ids: set[str] | None = None,
     parts_env: str = "",
     completed_parts=None,
@@ -2825,10 +2797,7 @@ def run_batch(
     `_already_done`）。stop 优先于 resume：暂停中收到控制请求会当场抛
     `Stopped`，不会把主循环卡在等恢复上。
 
-    `retry_budget`：这一趟是不是"重试失败项"那一轮（>0 表示是，且这是第几次）。
-    只有 >0 时失败才会被**剔除**（写 excused.jsonl、从分母扣掉）而不是记进
-    failures.jsonl。正常打标那一趟永远不剔除：第一次没成不代表救不回来，
-    那时把图判死等于用一次失败下结论。
+    `retry_budget`：手动重试允许的总轮数。调度任务用持久化的单图预算续做。
 
     `parts_env`：FOXLABEL_PARTS 的值（tag / nl / 空）。决定"已有产物"的判定
     要不要按侧粒子看——只补 nl 的片，已有 tag 产物不代表做完，反之亦然。
@@ -2849,26 +2818,48 @@ def run_batch(
     # "只做某一侧"——那会安静地把另一侧留空。
     from .inference.parts_resume import requested, CompletedParts
     parts_env = requested(parts_env)
-    allow_parts = bool(parts_env)
-    required_parts = parts_env.split(',') if parts_env else ['tag', 'nl']
+    allow_parts = bool(parts_env) or isinstance(completed_parts, CompletedParts)
+    from .inference.failure_ledger import FailureLedger, outstanding, redo_cutoffs, shard_name
+    output = getattr(client, "output", None)
+    mode = getattr(output, "mode", "both")
+    required_parts = tuple(parts_env.split(',')) if parts_env else (
+        (mode,) if mode in ("tag", "nl") and not (mode == "nl" and getattr(client, "need_tags", False))
+        else ("tag", "nl"))
     from .center_runtime.snapshot import exists as has_snapshot, state as snapshot_state
     center_done = set()
     center_redo = set()
+    redo_since = {}
     if has_snapshot(out_dir) and parts_env:
         snapshot = snapshot_state(out_dir)
         required = parts_env.split(',')
         center_done = set.intersection(*(set(snapshot.get('done', {}).get(p, [])) for p in required))
         center_redo = {r['image_id'] for r in snapshot.get('resolutions', [])
                        if r['part'] in required and r['state'] == 'redone'}
+        redo_since = redo_cutoffs(snapshot.get('resolutions', []))
     # 产出模式必须能产出被点名的那一侧。指向反了（parts=nl 而 mode=tag）时
     # 本侧**永远产不出**：跳过判定按本侧查、产物里却没有本侧，于是每张图
     # 白跑一遍还照常计入 done——"跑得很正常、账本也在涨、就是没补上"。
     # 放在这里而不是 run_client：run_batch 才是真正的执行入口。
     _mode = str(getattr(getattr(client, "output", None), "mode", "both") or "both")
-    if allow_parts and _mode not in ("both", parts_env) and not (parts_env == 'tag,nl' and _mode == 'nl' and client.need_tags):
+    if parts_env and _mode not in ("both", parts_env) and not (parts_env == 'tag,nl' and _mode == 'nl' and client.need_tags):
         raise ConfigError(
             f"派工要求这一片只补 {parts_env}，但产出模式是 {_mode}，"
             f"本侧永远不会产生内容。把产出模式改成 both 或 {parts_env}。")
+
+    ledger = failure_ledger if failure_ledger is not None else FailureLedger(failures, redo_since)
+    wanted = outstanding(failures) if only_ids is not None else {}
+    settlements = {}
+
+    def keys(task, parts):
+        shard = shard_name(task.shard)
+        return [(shard, task.image_id, part) for part in parts]
+
+    def append_event(fh, path, row):
+        if fh is not None:
+            from .storage.locking import FileLock
+            with FileLock(path.with_suffix(".lock")):
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+                fh.flush()
 
     # 惰性打开：一次都没失败时不该在产物目录里留一个空的 failures.jsonl，
     # 那看起来像"有失败明细而内容被吞了"。
@@ -2915,61 +2906,29 @@ def run_batch(
                 skipped_path.open("a", encoding="utf-8", buffering=1))
         return skipped_holder[0]
 
-    def note_skip(task: TaskRow, kind: str, reason: str) -> None:
-        """一行图"永远不会出产物"的三处记账，必须一起做。
+    def event(task, parts, **fields):
+        return {"image_id": task.image_id, "file": task.file, "shard": shard_name(task.shard),
+                "parts": parts, "ts": time.time(), **fields}
 
-        三处缺一不可，各管一件事：
-          1. skipped.jsonl —— 本机账本，续跑/重试靠它不再捞回来；
-          2. 产物分片的 excluded 行 —— **跟着数据走**。最终产物是所有人上传
-             后合并成一整份，那时本机这份 skipped.jsonl 早就不在手边了，
-             只有跟着分片走，合并侧/服务器侧才知道"这张是跳过的、不是漏做的"；
-          3. resolve_failure —— 冲销失败账里可能存在的旧行。
+    def resolve_failure(task, parts, *, buffered=False):
+        for key in keys(task, parts):
+            if key not in ledger.active and key not in wanted and ("", *key[1:]) not in wanted:
+                continue
+            ledger.clear(key)
+            row = event(task, [key[2]], resolved=True)
+            if buffered:
+                settlements[key] = row
+            else:
+                append_event(fail_fh(), failures, row)
 
-        ★为什么抽出来：两个调用点（输入无效 / 无画师）原来只做了其中一部分。
-          `skipped_artist` 以前**一处都没写**，只在 stats 里加个数，进程一退就
-          没了痕迹——服务器拿到分片后无法区分"这图没画师"和"这图被漏掉了"，
-          校验器只能把它报成缺失。合并成一处，两边口径才不会漂。
-        """
-        fh = skipped_fh()
-        if fh is not None:
-            from .storage.locking import FileLock
-            with FileLock(skipped_path.with_suffix(".lock")):
-                fh.write(json.dumps({
-                    "image_id": task.image_id, "file": task.file,
-                    "shard": Path(task.shard).name,
-                    "kind": kind, "error": reason, "ts": time.time(), "parts": required_parts,
-                }, ensure_ascii=False) + "\n")
-                fh.flush()
-        resolve_failure(task)
-        _write_excluded_row(sink, task, kind, reason)
-
-    def resolve_failure(task: TaskRow) -> None:
-        """往失败账追加一条"这张已经了结"的冲销行（重试成功 / 被跳过）。
-
-        failures.jsonl 是事件流：上一轮失败写的一行，重试成功了也不会消失。
-        读取方只看 id 集合的话，已经打好的图会一直算"还欠着"——侧栏数字虚高、
-        note 虚报，而且「重试失败」每点一次都会把它们再捞回来重打。
-
-        ★为什么不改成"成功时把那行删掉"：失败分支是多进程并发追加（FileLock +
-          append），删行要整文件重写、和它们抢同一把锁，几万张的批次里每成功
-          一张就重写一次账本，IO 会炸。追加一行是 O(1)，天然与失败写共用同
-          一把锁，读取方按"同一 id 最后一条为准"还原当前状态即可。
-
-        ★只在重试轮写：正常打标那一趟这张图根本不在失败账里，凭空多一行
-          resolved 反而会污染统计（一条没有对应失败的"了结"）。
-        """
-        if only_ids is None or task.image_id not in only_ids:
-            return
-        fh = fail_fh()
-        if fh is None:
-            return
-        line = json.dumps({"image_id": task.image_id, "resolved": True,
-                           "shard": Path(task.shard).name, "parts": required_parts,
-                           "ts": time.time()}, ensure_ascii=False)
-        from .storage.locking import FileLock
-        with FileLock(failures.with_suffix(".lock")):
-            fh.write(line + "\n")
-            fh.flush()
+    def note_skip(task, parts, kind, reason) -> None:
+        row = event(task, parts, kind=kind, error=reason)
+        append_event(skipped_fh(), skipped_path, row)
+        if skipped_path is not None:
+            for key in keys(task, parts):
+                ledger.excluded[key] = row
+        _write_excluded_row(sink, task, kind, reason, parts)
+        resolve_failure(task, parts)
 
     processed = 0
     warned: list = []
@@ -2992,89 +2951,74 @@ def run_batch(
                 print(f"[client][on_progress 异常] {type(exc).__name__}: {exc}"
                       "（后续同类异常不再提示）", file=sys.stderr, flush=True)
 
-    def commit(task: TaskRow, outcome: Outcome, slot: int = 0) -> None:
+    def commit(task, parts, outcome, slot=0, round_no=1) -> bool:
+        """Return true when the current claim should get another inference round."""
         nonlocal processed
-        processed += 1
-        # 先把槽号落进 outcome 再 emit：订阅方按它累加"每张卡各打了多少"。
         outcome.slot = slot
-        # 失败的请求同样花掉了输入 token（云端按请求计费），别只统计成功的。
         stats.prompt_tokens += outcome.prompt_tokens
         stats.tokens += outcome.tokens
         stats.rate_limited += outcome.rate_limited
+        stats.wall_ms += outcome.wall_ms
+        processed += 1
         if not outcome.ok:
+            if outcome.skipped:
+                note_skip(task, parts, "skipped", outcome.error)
+                if work is not None:
+                    work.release(task.image_id)
+                stats.blank_skipped += 1
+                emit("skipped", task, outcome)
+                return False
+
+            model_output = outcome.model_output_failure and not outcome.fatal
+            row = event(task, parts, error=outcome.error or "未知原因", attempts=outcome.attempts,
+                        failure_kind="model_output" if model_output else "other")
+            scope = keys(task, parts)
+            counts = [ledger.counts.get(key, 0) + 1 for key in scope] if model_output else []
+            if counts and max_failures > 0 and min(counts) >= max_failures and excused_path is not None:
+                reason = f"{outcome.error or '模型输出不合格'}（有效失败 {min(counts)} 次）"
+                row.update(kind="excused", error=reason, failure_rounds=min(counts))
+                append_event(excused_fh(), excused_path, row)
+                for key in scope:
+                    ledger.excluded[key] = row
+                _write_excluded_row(sink, task, "excused", reason, parts)
+                resolve_failure(task, parts)
+                if work is not None:
+                    work.release(task.image_id)
+                stats.excused += 1
+                outcome.excused, outcome.error = True, reason
+                print(f"[client][剔除] {task.image_id}  {reason}", file=sys.stderr, flush=True)
+                emit("excused", task, outcome)
+                return False
+
+            append_event(fail_fh(), failures, row)
+            for key in scope:
+                settlements.pop(key, None)
+                ledger.active[key] = True
+            for key, count in zip(scope, counts):
+                ledger.counts[key] = count
+            rounds = max_failures if retry_model_output else retry_budget
+            if counts and round_no < rounds:
+                processed -= 1
+                print(f"[client][补跑] {task.image_id}  第 {round_no} 轮：{outcome.error}",
+                      file=sys.stderr, flush=True)
+                return True
+
             if work is not None:
                 work.release(task.image_id)
-            # ★跳过与失败必须在这一步之前分开：跳过的不进 failures.jsonl、
-            #   不算 failed、不参与熔断。理由是它们的"补救"是一个都不做
-            #   （输入图本身就是空的），而 failures.jsonl 的语义是"这张该成
-            #   却没成"。混进去之后，靠 failures 累计次数跳过重试的逻辑
-            #   会把它们当成需要反复重试的坏样本，白跑 3 轮。
-            if outcome.skipped:
-                stats.blank_skipped += 1
-                stats.wall_ms += outcome.wall_ms
-                print(f"[client][跳过] {task.image_id}  {outcome.error}",
-                      file=sys.stderr, flush=True)
-                # 明细归档（本机账 + 分片 excluded 行 + 冲销失败账）
-                note_skip(task, "skipped", outcome.error)
-                emit("skipped", task, outcome)
-                return
-            # 已彻底剔除的老样本：不重跑、不算失败、不进任何一本账。
-            # 它之所以出现在这里，是因为"重试失败项"按分片捞了几千个 id，
-            # 其中大部分可能早就被剔除了（那时它已经没有机会出现在输入里）。
-            if outcome.retired:
-                stats.wall_ms += outcome.wall_ms
-                emit("retired", task, outcome)
-                return
-            line = json.dumps({
-                "image_id": task.image_id, "file": task.file,
-                "shard": Path(task.shard).name, "error": outcome.error, "parts": required_parts,
-                "attempts": outcome.attempts, "ts": time.time(),
-            }, ensure_ascii=False)
-            # 坏样本剔除：重试轮次已经用完，仍失败。
-            # 与上面的普通失败**分开记**：这一张以后不会再试，写进 failures
-            # 只会让下一次续跑把它重新捞出来，形成"重跑 → 还失败 → 重跑"的死循环。
-            #
-            # ★只在重试轮里剔除（retry_budget > 0）。正常打标那一趟永远不剔除：
-            #   第一次没成不代表救不回来，那时候就把图判死等于拿一次失败下结论，
-            #   而那正是"失败项还有救"这个前提本身。
-            if outcome.excused and retry_budget > 0:
-                stats.excused += 1
-                stats.wall_ms += outcome.wall_ms
-                fh = excused_fh()
-                if fh is not None:
-                    from .storage.locking import FileLock
-                    with FileLock(excused_path.with_suffix(".lock")):
-                        fh.write(line + "\n")
-                        fh.flush()
-                print(f"[client][剔除] {task.image_id}  {outcome.error}",
-                      file=sys.stderr, flush=True)
-                _write_excluded_row(sink, task, "excused", outcome.error)
-                emit("excused", task, outcome)
-                return
             stats.failed += 1
-            stats.wall_ms += outcome.wall_ms
-            from .local_tag import reason_key as _reason_key
-
-            for r in (outcome.error or "未知原因").split("; ")[:3]:
-                key = _reason_key(r)
+            from .local_tag import reason_key
+            for reason in row["error"].split("; ")[:3]:
+                key = reason_key(reason)
                 stats.by_reason[key] = stats.by_reason.get(key, 0) + 1
+            print(f"[client][失败] {task.image_id}  {outcome.error}", file=sys.stderr, flush=True)
+            emit("failed", task, outcome)
             if outcome.fatal:
                 fatal_streak[0] += 1
                 if fatal_streak[0] >= _FATAL_BREAK:
-                    # 这里是"整批停下"而不是"这张跳过"：密钥/模型名/地址错了，
-                    # 后面每一张都会以同样的方式失败，跑完只会得到一目录失败明细。
                     raise Stopped(
                         f"连续 {fatal_streak[0]} 条配置性错误（{outcome.error[:120]}），"
                         f"已中止整批——请先修好密钥 / 模型名 / 地址")
-            fh = fail_fh()
-            if fh is not None:
-                from .storage.locking import FileLock
-                with FileLock(failures.with_suffix(".lock")):
-                    fh.write(line + "\n")
-                    fh.flush()
-            print(f"[client][失败] {task.image_id}  {outcome.error}", file=sys.stderr, flush=True)
-            emit("failed", task, outcome)
-            return
+            return False
 
         # mirror 布局的图真的带子目录，而 image_id 是全局序号（`画师-000123`），
         # 两者对不上。产物里不记 rel_path 的话，合并侧只能拼成扁平路径，训练
@@ -3105,27 +3049,23 @@ def run_batch(
                     if work is not None:
                         work.release(task.image_id)
         except OSError as exc:
-            if work is not None and sink is None:
+            if work is not None:
                 work.release(task.image_id)
             stats.failed += 1
+            append_event(fail_fh(), failures, event(task, parts, error=f"产物写入失败: {exc}",
+                                                   failure_kind="other"))
             print(f"[client][写入失败] {task.image_id}: {exc}", file=sys.stderr, flush=True)
             # 算完成后挂了写盘，结果同样是"这张没有产物"，对订阅方而言就是 failed。
             emit("failed", task, outcome)
             return
 
         stats.done += 1
-        stats.wall_ms += outcome.wall_ms
         # token 已在上面对所有结果统一累加过；这里只负责把连续失败计数清零。
         fatal_streak[0] = 0
         if outcome.cached:
             stats.cached += 1
-        # 这张图以前被判过"坏样本"，这次换了参数又打成功了：把它从剔除账里
-        # 撤回来。不撤的话它会被永远当成坏样本，每次重试都被 retired 拦掉，
-        # 剔除统计也一直虚高一张。写在产物之后、done 之前——产物落了盘才算数。
-        if only_ids and task.image_id in only_ids and excused_path is not None:
-            _unexcuse(excused_path, task.image_id)
-        # 失败账里那条旧失败行到此为止：这张已经有产物了，下一轮不该再捞它。
-        resolve_failure(task)
+        produced = tuple(part for part in ("tag", "nl") if getattr(outcome, part) is not None)
+        resolve_failure(task, produced, buffered=sink is not None)
         if verbose:
             n = stats.skipped + processed
             print(f"  [{n}/{stats.total}] {task.image_id}  "
@@ -3135,6 +3075,7 @@ def run_batch(
             print(f"[client] {stats.skipped + processed}/{stats.total}  "
                   f"完成 {stats.done}  失败 {stats.failed}", flush=True)
         emit("done", task, outcome)
+        return False
 
     def pending_items():
         """惰性生成待处理项。
@@ -3153,20 +3094,16 @@ def run_batch(
             # 「只重试失败项」：不在这份 id 集里的直接不看，**连 total 都不加**。
             # 分母必须是"这次真的要做的张数"，否则进度条会停在 80/12121，
             # 看起来像任务卡死。放在 stats.total 之前是刻意的。
-            if only_ids is not None and task.image_id not in only_ids:
-                continue
             selector = getattr(client, "item_selector", None)
             if selector is not None:
                 selected, task, data = selector(task, data, reader)
                 if not selected:
                     continue
+            scope = keys(task, required_parts)
+            if only_ids is not None and (task.image_id not in only_ids or
+                    not any(key in wanted or ("", *key[1:]) in wanted for key in scope)):
+                continue
             stats.total += 1
-            if training_tags is not None:
-                from dataclasses import replace
-                final_tag = training_tags.get(task.image_id)
-                if final_tag is None:
-                    raise ConfigError(f"训练模板包含 {{tag}}，但图片 {task.image_id} 尚无标签产物，请先完成标签阶段")
-                task = replace(task, training_tags=tuple(final_tag[0].get("tags", [])))
             task_force = force or (task.image_id in center_redo and
                                   (completed_parts is None or task.image_id not in completed_parts))
             if not task_force and completed_parts is not None and task.image_id in completed_parts:
@@ -3177,26 +3114,36 @@ def run_batch(
                     attach_review(hair, task, payload,
                                   lambda: data if data is not None else reader.read(task.shard, task.file), path)
                 stats.skipped += 1
+                resolve_failure(task, required_parts)
                 emit("skipped", task, None)
                 continue
             if not task_force and task.image_id in center_done:
                 stats.skipped += 1
+                resolve_failure(task, required_parts)
                 emit("skipped", task, None)
                 continue
-            # 先查失败账：字典查找比读两个 json 便宜，也更能说明问题。
-            # 累计到上限的这张**这次不再尝试**——它已经重试过很多次，每次都
-            # 以同样的方式失败，再烧一遍推理只是浪费。
-            if (not task_force and max_failures and fail_counts
-                    and fail_counts.get(task.image_id, 0) >= max_failures):
-                stats.blacklisted += 1
-                _write_excluded_row(sink, task, "excused",
-                                    f"累计失败 {fail_counts[task.image_id]} 次，达到重试上限")
-                if verbose:
-                    print(f"  [跳过] {task.image_id}"
-                          f"（重试后依然失败，累计 {fail_counts[task.image_id]} 次）",
-                          flush=True)
-                emit("blacklisted", task, None)
+            scope = [key for key in scope if task_force or key not in ledger.excluded
+                     or not ledger.current(key, ledger.excluded[key])]
+            if isinstance(completed_parts, CompletedParts):
+                if not force:
+                    existing = tuple(key[2] for key in scope
+                                     if task.image_id in completed_parts.parts[key[2]])
+                    resolve_failure(task, existing)
+                    scope = [key for key in scope if key[2] not in existing]
+                if only_ids is not None:
+                    scope = [key for key in scope if key in wanted or ("", *key[1:]) in wanted]
+            if not scope:
+                stats.skipped += 1
+                emit("skipped", task, None)
                 continue
+            parts = tuple(key[2] for key in scope) if allow_parts else required_parts
+            need = ",".join(parts) if allow_parts else ""
+            if training_tags is not None and "nl" in parts:
+                from dataclasses import replace
+                final_tag = training_tags.get(task.image_id)
+                if final_tag is None:
+                    raise ConfigError(f"训练模板包含 {{tag}}，但图片 {task.image_id} 尚无标签产物，请先完成标签阶段")
+                task = replace(task, training_tags=tuple(final_tag[0].get("tags", [])))
             # parquet 模式下"文件存在"这条判定不成立（一个分片里有很多行），
             # 改成查启动时建好的 id 集合。两者语义相同：这张已经做完了。
             # ★只补一侧时（allow_parts）这个索引**不能信**：它同样是"任一侧
@@ -3211,8 +3158,9 @@ def run_batch(
                     emit("skipped", task, None)
                     continue
             elif sink is None and not task_force and _already_done(
-                    client, task, out_dir, layout, require=parts_env):
+                    client, task, out_dir, layout, require=need):
                 stats.skipped += 1
+                resolve_failure(task, parts if need else ())
                 if verbose:
                     print(f"  [跳过] {task.image_id}（产物已存在）", flush=True)
                 emit("skipped", task, None)
@@ -3231,7 +3179,7 @@ def run_batch(
                 # ★这类图以前只在 stats 里加个计数，一处都不落盘：进程一退就
                 #   没有痕迹了。服务器/合并侧因此无法区分"这图没画师"和"这图
                 #   被漏掉了"，校验只能把它报成缺失。走与"输入无效"同一函数。
-                note_skip(task, "artist", _reason)
+                note_skip(task, parts, "artist", _reason)
                 # 带 outcome：订阅方要靠它把"没画师"和"产物已有"分开记
                 emit("skipped", task, Outcome(
                     task.image_id, False, skipped=True, skipped_artist=True,
@@ -3242,8 +3190,9 @@ def run_batch(
             # 此时改为直接看本侧产物文件——这条路跟上面 sink 分支同一个理由，
             # 只是"哪一侧算有效"由派工点名。
             if allow_parts and not task_force and _already_done(
-                    client, task, out_dir, layout, require=parts_env):
+                    client, task, out_dir, layout, require=need):
                 stats.skipped += 1
+                resolve_failure(task, parts)
                 if verbose:
                     print(f"  [跳过] {task.image_id}（{parts_env} 侧产物已有）", flush=True)
                 emit("skipped", task, None)
@@ -3277,12 +3226,13 @@ def run_batch(
                 # （sink 形态下产物在分片里，逐图文件查不到，只能靠 claim 的锁
                 #   互斥，所以这里仍只查 sink is None 的那条路。）
                 if sink is None and not task_force and _already_done(
-                        client, task, out_dir, layout, require=parts_env):
+                        client, task, out_dir, layout, require=need):
                     work.release(task.image_id)
                     stats.skipped += 1
+                    resolve_failure(task, parts if need else ())
                     emit("skipped", task, None)
                     continue
-            yield task, data
+            yield task, data, parts
 
     # 多卡：每个 client 一个槽，槽内再并发。没给 clients 就是单服务、单槽。
     slots: list[TaggerClient] = list(clients) if clients else [client]
@@ -3306,9 +3256,9 @@ def run_batch(
                 raise Stopped("暂停期间收到停止请求")
             time.sleep(0.2)
 
-    def process(slot, task, data, reader):
+    def process(slot, task, data, parts):
         if isinstance(completed_parts, CompletedParts):
-            return completed_parts.process(slots[slot], task, data, reader, force=force)
+            return completed_parts.process(slots[slot], task, data, reader, parts=parts)
         return slots[slot].process(task, data, reader)
 
     def _result(fut: Future, task: TaskRow) -> Outcome:
@@ -3336,19 +3286,23 @@ def run_batch(
 
     try:
         if workers <= 1:
-            for task, data in pending_items():
-                if _stopping():
-                    _flush_sink()
-                    raise Stopped("收到停止请求")
-                if paused is not None and paused():
-                    _flush_sink()
-                    _wait_resume()
-                if guard is not None:
-                    _check_guard(guard)
-                outcome = process(0, task, data, reader)
-                commit(task, outcome, 0)
-                if guard is not None:
-                    guard.after_unit()
+            for task, data, parts in pending_items():
+                round_no = 1
+                while True:
+                    if _stopping():
+                        _flush_sink()
+                        raise Stopped("收到停止请求")
+                    if paused is not None and paused():
+                        _flush_sink()
+                        _wait_resume()
+                    if guard is not None:
+                        _check_guard(guard)
+                    retry = commit(task, parts, process(0, task, data, parts), round_no=round_no)
+                    if guard is not None:
+                        guard.after_unit()
+                    if not retry:
+                        break
+                    round_no += 1
             if _stopping():
                 _flush_sink()
                 raise Stopped("收到停止请求")
@@ -3356,35 +3310,42 @@ def run_batch(
 
         with ThreadPoolExecutor(max_workers=workers) as pool:
             # 键里带上槽号：结算时要按它记"这张是哪张卡打的"。
-            pending: dict[Future, tuple[TaskRow, int]] = {}
+            from collections import deque
+            retries = deque()
+            pending: dict[Future, tuple] = {}
             it = pending_items()
             exhausted = False
 
             def submit_next(slot: int) -> bool:
                 nonlocal exhausted
-                if exhausted:
+                if exhausted and not retries:
                     return False
                 if _stopping():
                     return False      # 停补新任务；在途的等它们自然收尾
                 if paused is not None and paused():
                     return False      # 暂停也停补，但主循环会等回来接着发
-                try:
-                    task, data = next(it)
-                except StopIteration:
-                    exhausted = True
-                    return False
+                if retries:
+                    task, data, parts, round_no = retries.popleft()
+                else:
+                    try:
+                        task, data, parts = next(it)
+                    except StopIteration:
+                        exhausted = True
+                        return False
+                    round_no = 1
                 if guard is not None:
                     _check_guard(guard)
                 # 只补回刚空出的槽，保证快卡不会把请求堆到仍在忙的慢卡。
-                fut = pool.submit(process, slot, task, data, reader)
-                pending[fut] = (task, slot)
+                fut = pool.submit(process, slot, task, data, parts)
+                pending[fut] = task, data, parts, round_no, slot
                 return True
 
             def settle(done) -> list[int]:
                 freed = []
                 for fut in done:
-                    task, slot = pending.pop(fut)
-                    commit(task, _result(fut, task), slot)
+                    task, data, parts, round_no, slot = pending.pop(fut)
+                    if commit(task, parts, _result(fut, task), slot, round_no):
+                        retries.append((task, data, parts, round_no + 1))
                     freed.append(slot)
                 return freed
 
@@ -3406,7 +3367,7 @@ def run_batch(
             while True:
                 # 全部提交完且没有在途：真的跑完了。先判这个，否则"暂停"会
                 # 卡在一批已经做完的图上，状态一直显示暂停。
-                if exhausted and not pending:
+                if exhausted and not pending and not retries:
                     break
 
                 if paused is not None and paused() and not _stopping():
@@ -3435,8 +3396,16 @@ def run_batch(
             raise Stopped("收到停止请求")
         return stats
     finally:
-        for fh in fail_holder:
-            fh.close()
+        try:
+            if settlements:
+                sink.flush()
+                for row in settlements.values():
+                    append_event(fail_fh(), failures, row)
+        finally:
+            if failure_ledger is None:
+                ledger.close()
+            for fh in (*fail_holder, *skipped_holder, *excused_holder):
+                fh.close()
 
 
 def _check_guard(guard: ResourceGuard) -> None:
@@ -3768,7 +3737,8 @@ def run_client(args, ops: OpsConfig, table: dict,
                on_log=None, guard: "ResourceGuard | None" = None,
                only_failed: bool = False,
                retry_budget: int = 1,
-               parts_env: str = "") -> int:
+               parts_env: str = "",
+               guard_policy: dict[str, float] | None = None) -> int:
     """CLI 入口的实体。参数解析留在 cli.py，这里只做组装与执行。
 
     `on_progress` 原样透传给 `run_batch`（Web 层靠它推实时进度）；
@@ -3789,9 +3759,7 @@ def run_client(args, ops: OpsConfig, table: dict,
     效果，但它要扫完 12121 张才知道哪 80 张该做，而且 `stats.total` 会变成
     整片张数，进度条上看起来像"从头又跑了一遍"。
 
-    `retry_budget`：允许这样重试几轮。>0 时仍失败的样本会被剔除
-    （excused.jsonl + 从分母扣除）而不是继续留在 failures 里——见
-    `OutputSpec.retry_failed_rounds`。
+    `retry_budget`：手动重试最多运行几轮。达到有效失败上限才会写排除记录。
     """
 
     def _log(msg: str) -> None:
@@ -3822,6 +3790,19 @@ def run_client(args, ops: OpsConfig, table: dict,
     from dataclasses import replace
 
     output = replace(output, mode=mode)
+    from .center_runtime.nl_language import from_environment as language_plan_from_environment
+    nl_language = getattr(args, "nl_language", "") if output.wants_nl else ""
+    try:
+        language_plan = language_plan_from_environment() if output.wants_nl else None
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+    if language_plan and language_plan["version"] == 2:
+        if nl_language not in ("zh", "en"):
+            raise ConfigError("本次 NL 租约需要按语言加载模型")
+    else:
+        nl_language = ""
+    if language_plan is not None:
+        output = replace(output, caption_zh_ratio=0 if nl_language == "en" else language_plan["zh_ratio"])
 
     from .text_encoding.tokenizer import require_training_text
     require_training_text(mode)
@@ -3854,6 +3835,8 @@ def run_client(args, ops: OpsConfig, table: dict,
     from .inference.torii_caption import is_torii
     torii_caption = (getattr(args, "caption_format", "") == "torii" or is_torii(getattr(args, "model_name", ""))) and output.wants_nl and not provider
     if torii_caption:
+        if language_plan is not None and language_plan["zh_ratio"] > 0 and nl_language != "en":
+            raise ConfigError("ToriiGate-0.5 仅支持英文描述，不能执行含中文的中心 NL 语言计划；请使用支持中文的模型")
         output = replace(output, nl_max_tokens=2048, caption_zh_ratio=0)
     quality: QualityPolicy = ops.quality_policy()
     if torii_caption:
@@ -4003,6 +3986,11 @@ def run_client(args, ops: OpsConfig, table: dict,
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    from .center_runtime.nl_language import choices_for_run
+    language_choices = choices_for_run(language_plan, out_dir) if output.wants_nl else None
+    if language_plan is not None:
+        _log(f"[client] 中心 NL 语言计划：本租约中文 {language_plan['zh_ratio']:.1%}，"
+             f"策略版本 {language_plan['policy_version']}；已选语言的图片重试时保持原语言")
 
     if tag_backend is not None and not output.wants_nl:
         fp = {"model_id": tag_backend.model_id, "precision": tag_precision,
@@ -4127,17 +4115,28 @@ def run_client(args, ops: OpsConfig, table: dict,
         stage=stage,
         pixel_cap=server_cap,
         concurrency=concurrency,
-        escalate_url=str(getattr(args, "escalate_url", "") or ""),
-        escalate_model=str(getattr(args, "escalate_model", "") or ""),
+        escalate_url="" if nl_language else str(getattr(args, "escalate_url", "") or ""),
+        escalate_model="" if nl_language else str(getattr(args, "escalate_model", "") or ""),
         cache=cache,
         provider=provider,
         api_key=api_key,
         # 中文 NL 比例来自 output 段（tiers.yaml）。0 = 全英文，老批次照旧。
         caption_zh_ratio=float(getattr(output, "caption_zh_ratio", 0.0) or 0.0),
+        language_choices=language_choices,
+        nl_language=nl_language,
     )
     clients = [TaggerClient(base_url=u, **client_kwargs) for u in service_urls]
     client = clients[0]
     client.item_selector = getattr(args, "item_selector", None)
+    if nl_language:
+        selector = client.item_selector
+
+        def select_language(task, data, reader):
+            if language_choices.language(task.image_id) != nl_language:
+                return False, task, data
+            return selector(task, data, reader) if selector else (True, task, data)
+
+        client.item_selector = select_language
     client.before_process = getattr(args, "before_process", None)
     if len(clients) > 1:
         _log(f"[client] 多卡服务 : {len(clients)} 个 "
@@ -4168,56 +4167,25 @@ def run_client(args, ops: OpsConfig, table: dict,
     work = None
     done_ids = None
     completed_parts = None
+    failure_ledger = None
     training_tags = None
     # 派工点名补哪一侧时，"已有产物"的判据要收紧（见 run_batch 的 parts_env）。
     # 归一放在这里，日志与跳过判定读的是同一个值，不会各说各话。
     from .inference.parts_resume import requested, CompletedParts
     from .center_runtime.snapshot import exists as has_snapshot, state as snapshot_state
     parts_want = requested(parts_env or os.environ.get('FOXLABEL_PARTS', ''))
-    # 跨运行累计的失败账。同一张图失败到 max_failures 次就不再碰它，
-    # 否则每次重跑都要为同一批坏样本重烧 3 次推理。
-    max_failures = int(getattr(args, "max_failures", 3) or 0)
-    fail_counts = load_failure_counts(failures)
-    if fail_counts:
-        black = sum(1 for n in fail_counts.values() if max_failures and n >= max_failures)
-        _log(f"[client] 历史失败 : {len(fail_counts)} 个 id，"
-             f"其中 {black} 个已达上限（本次跳过）")
-
-    # ---- 只重试失败项
-    # 与"整片重跑"的区别不在结果（成功过的都会跳过），而在**代价与进度口径**：
-    # 整片重跑要扫完全部输入才知道该做哪几张，进度分母是整片张数；这里只把
-    # failures.jsonl 里的 id 拿出来做，分母就是失败数。用户点的是"重试失败的"，
-    # 界面上就该只看到那几十张在动。
+    max_failures = max(0, int(getattr(args, "max_failures", 3) or 0))
+    managed_shard = bool(parts_want and os.environ.get("FOXLABEL_PACKAGE"))
     retry_budget = max(0, int(retry_budget or 0))
     retry_ids: set[str] | None = None
     if only_failed:
-        excused_file = failures.with_name("excused.jsonl") if failures else None
-        retired_ids = load_excused_ids(excused_file)
-        wanted = load_failed_ids(failures)
-        # 剔除过的 id 不再重试：它们的结论上次已经写死了。老样本随时可能被
-        # 人工从 excused.jsonl 里删掉，那时它自然回到"可重试"的集合里。
-        retry_ids = {k for k in wanted if k not in retired_ids}
+        retry_ids = set(load_failed_ids(failures))
         if not retry_ids:
-            _log("[client] 没有需要重试的失败项"
-                 + (f"（另有 {len(retired_ids)} 个已剔除的坏样本不会再试）"
-                    if retired_ids else ""))
+            _log("[client] 没有需要重试的失败项")
             return 0
-        _log(f"[client] 只重试失败项 : {len(retry_ids)} 张"
-             f"（允许重试 {retry_budget} 轮，仍失败则剔除出分母）")
-        # 这条路上的失败要判成"剔除"而不是"下次再做"。多卡时每一路的
-        # client 都要置位，否则失败落在别的卡上就还是老行为。
-        for _c in (clients or ([client] if client is not None else [])):
-            if _c is not None:
-                _c._retrying_failed = True
-        # 「失败过 3 次就不再尝试」在这条路上必须关掉，否则一条都做不了：
-        # 这些图本来就是因为失败过才被选出来的，用同一个上限拦自己是自相矛盾。
-        max_failures = 0
-        fail_counts = {}
-        if retry_budget <= 0:
-            # 0 轮意思就是"不许剔除"：失败项照老样子再记一次失败账，
-            # 留给人工看。这也是唯一"重试完还留在 failures 里"的组合。
-            _log("[warn] retry_failed_rounds=0：本次失败项不会被剔除，"
-                 "仍会留在 failures.jsonl 里")
+        _log(f"[client] 只重试失败项：{len(retry_ids)} 张，每张最多 {max(1, retry_budget)} 轮")
+        if retry_budget == 0:
+            max_failures = 0
 
     # 分片级完成标记：HF 模式下重跑时整片跳过。
     # 存在单独的 .hf-done 目录而不是产物目录根下，免得被 merge 的扫描扫到。
@@ -4239,6 +4207,8 @@ def run_client(args, ops: OpsConfig, table: dict,
                 or marker.startswith(f"complete-v3\t{name}\t"))
 
     def mark_shard_done(name: str, excused: int = 0) -> None:
+        if only_failed or parts_want:
+            return
         # 分片 sink 会攒行；必须先成功封盘，再承诺下次可整片跳过。
         if sink is not None:
             sink.flush()
@@ -4255,12 +4225,20 @@ def run_client(args, ops: OpsConfig, table: dict,
     # watchdog 各自采样、各自熔断的鬼畜局面。
     owns_guard = guard is None
     if guard is None and not args.no_guard:
+        policy = (
+            resolve_guard_policy(guard_policy, base=ops.guard_policy())
+            if guard_policy
+            else ops.guard_policy()
+        )
         guard = ResourceGuard(
-            ops.guard_policy(),
+            policy,
             data_dir=out_dir,
             device_name=str(fp.get("device") or ""),
             verbose=True,
         )
+        if config_path := os.environ.get('LULYNX_CENTER_DUTY_CONFIG'):
+            from .runtime.live_duty import LiveDuty
+            guard.live_duty = LiveDuty(guard, config_path, Path(config_path).with_name('duty-feedback.json'))
 
     def run_group(group: list[Path], *, hf_repo_name: str = "") -> tuple[int, bool]:
         """处理一组包。本地模式一组，HF 模式一个 tar 一组（下完就删）。
@@ -4294,7 +4272,6 @@ def run_client(args, ops: OpsConfig, table: dict,
                 stats=stats,
                 failures=failures,
                 verbose=not args.quiet,
-                fail_counts=fail_counts,
                 max_failures=max_failures,
                 stage_timer=stage,
                 sink=sink,
@@ -4304,7 +4281,9 @@ def run_client(args, ops: OpsConfig, table: dict,
                 should_stop=should_stop,
                 paused=paused,
                 clients=clients,
-                retry_budget=retry_budget,
+                retry_budget=retry_budget if only_failed else 0,
+                retry_model_output=managed_shard,
+                failure_ledger=failure_ledger,
                 only_ids=retry_ids,
                 parts_env=parts_want, completed_parts=completed_parts, training_tags=training_tags,
             )
@@ -4377,7 +4356,6 @@ def run_client(args, ops: OpsConfig, table: dict,
                 stats=stats,
                 failures=failures,
                 verbose=not args.quiet,
-                fail_counts=fail_counts,
                 max_failures=max_failures,
                 stage_timer=stage,
                 sink=sink,
@@ -4387,7 +4365,9 @@ def run_client(args, ops: OpsConfig, table: dict,
                 should_stop=should_stop,
                 paused=paused,
                 clients=clients,
-                retry_budget=retry_budget,
+                retry_budget=retry_budget if only_failed else 0,
+                retry_model_output=managed_shard,
+                failure_ledger=failure_ledger,
                 only_ids=retry_ids,
                 parts_env=parts_want, completed_parts=completed_parts, training_tags=training_tags,
             )
@@ -4521,13 +4501,16 @@ def run_client(args, ops: OpsConfig, table: dict,
     code = 0
     started = time.time()
     try:
+        from .inference.failure_ledger import FailureLedger, redo_cutoffs
+        failure_ledger = FailureLedger(failures, redo_cutoffs(snapshot_state(out_dir).get("resolutions", []))
+                                       if parts_want else {})
         from .storage.work import WorkIndex
         work = WorkIndex(out_dir)
         work.refresh()
         done_ids = work
         workflow_part = str(getattr(args, "workflow_part", ""))
         resume_part = workflow_part or (parts_want if parts_want in ('tag', 'nl') else '')
-        if parts_want == 'tag,nl' and not workflow_part:
+        if (parts_want == 'tag,nl' or (only_failed and output.mode == 'both')) and not workflow_part:
             from .verification.local import paths as local_paths
             completed_parts = CompletedParts(out_dir,
                 paths=local_paths(out_dir, os.environ.get('FOXLABEL_PACKAGE', ''), isolated=has_snapshot(out_dir)),
@@ -4706,7 +4689,7 @@ def run_client(args, ops: OpsConfig, table: dict,
                     [(p.name, str(p.resolve())) for p in parquet_files],
                     shard_mark=False,
                 )
-                if not stats.total:
+                if not stats.total and not nl_language:
                     raise ConfigError(
                         "这些 parquet 里没有可处理的行：确认有 image 列（图片字节）"
                         "与 image_id 列。")
@@ -4773,6 +4756,8 @@ def run_client(args, ops: OpsConfig, table: dict,
             completed_parts.close()
         if training_tags is not None:
             training_tags.close()
+        if failure_ledger is not None:
+            failure_ledger.close()
         if (getattr(args, "hair_batch", None) is not None or getattr(args, "workflow_part", "")) and tag_backend is not None:
             from .hair_color.pixai_runtime import release_backend
             release_backend(tag_backend)

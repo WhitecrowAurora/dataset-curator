@@ -10,7 +10,7 @@ import { ProgressBar } from '../components/ui/ProgressBar'
 
 const LAST_JOB = 'tagger-jsonl-clean-job'
 
-export function Tools() {
+export function Tools({ embedded = false }: { embedded?: boolean }) {
   const [path, setPath] = useState('')
   const [recursive, setRecursive] = useState(false)
   const [job, setJob] = useState<JsonlCleanJob | null>(null)
@@ -66,9 +66,9 @@ export function Tools() {
   }
 
   return (
-    <div className="lx-page-enter mx-auto flex max-w-5xl flex-col gap-4">
-      <PageHeader icon={<Wrench size={17} />} title="工具" description="整理已经打好的标注产物" />
-      <SectionPanel title="JSONL 标签置信度清洗" description="将 tags 中的 [标签, 置信度] 转为纯标签，保留标签顺序和其他字段。">
+    <div className={embedded ? 'flex flex-col gap-3.5' : 'lx-page-enter mx-auto flex max-w-6xl flex-col gap-3.5'}>
+      {!embedded && <PageHeader icon={<Wrench size={17} />} title="工具" />}
+      <SectionPanel title="JSONL 标签置信度清洗" description="将 tags 中的 [标签, 置信度] 转为纯标签">
         <div className="space-y-4">
           <SettingRow label="已打好的 JSONL" icon={<FileJson size={14} />} required>
             <div className="flex w-full gap-2">
@@ -80,9 +80,8 @@ export function Tools() {
               </button>
             </div>
           </SettingRow>
-          <ToggleRow checked={recursive} onChange={setRecursive} disabled={running} label="递归子文件夹"
-            hint="输入为文件夹时，也处理全部子文件夹中的 JSONL；选择单个文件时只处理该文件。" />
-          <p className="text-xs text-lx-muted">修正版保存到旁边的新文件夹，保留原文件名和子目录结构。原文件保留；坏行原样保留并列出行号。</p>
+          <ToggleRow checked={recursive} onChange={setRecursive} disabled={running} label="递归子文件夹" />
+          <p className="text-xs text-lx-muted">输出至旁边新目录，保留原文件。</p>
           <button type="button" className="lx-btn-primary inline-flex items-center gap-2" disabled={running || !path.trim()} onClick={() => void start()}>
             {running ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />} {running ? '正在清洗' : '开始清洗'}
           </button>

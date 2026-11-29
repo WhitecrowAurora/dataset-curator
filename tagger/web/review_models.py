@@ -35,7 +35,7 @@ def catalog() -> list[dict]:
         entry = {
             "key": key,
             "title": "ToriiGate-0.5" if torii else "动漫 / 真人自动分流" if media else ("MobileNetV3 发色" if key == MODEL_NAMES[0] else "CAFormer 发色"),
-            "note": ("动漫描述与补充复核 · llama.cpp Q6_K + FP16 视觉编码器" if torii
+            "note": ("动漫描述与补充复核 · llama.cpp / lulynx · Q6_K + FP16 视觉编码器" if torii
                      else "CPU MobileNetV3 · 未知来源逐图判定；低置信使用 Qwen · OpenRAIL" if media
                      else "CPU ONNX · 10 类发色；银、灰、白、金统一为浅色组"),
             "download_repo": TORII_REPO if torii else media_route.REPO if media else REPO,

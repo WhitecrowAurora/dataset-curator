@@ -275,18 +275,18 @@ def tag_items(backend, items: Sequence[TagItem], *, out_dir: str | Path,
               should_stop: StopFlag | None = None,
               stats: TagStats | None = None,
               read_bytes: Callable[[TagItem], bytes] | None = None,
-              guard=None, max_retries: int = 2) -> TagStats:
+              guard=None, max_retries: int = 2, artist_rule=None) -> TagStats:
     from .storage.work import WorkIndex
     with WorkIndex(Path(out_dir)) as work:
         work.refresh()
         return _tag_items(backend, items, out_dir=out_dir, force=force,
                           on_progress=on_progress, should_stop=should_stop, stats=stats,
                           read_bytes=read_bytes, guard=guard, work=work,
-                          max_retries=max_retries)
+                          max_retries=max_retries, artist_rule=artist_rule)
 
 
 def _tag_items(backend, items, *, out_dir, force, on_progress, should_stop,
-               stats, read_bytes, guard, work, max_retries=2):
+               stats, read_bytes, guard, work, max_retries=2, artist_rule=None):
     """按批打标并落盘。返回结账过的 TagStats。
 
     `should_stop` 是**协作式**中止：只在块边界检查，正在算的那一块会算完
@@ -382,6 +382,14 @@ def _tag_items(backend, items, *, out_dir, force, on_progress, should_stop,
             raise RuntimeError(f"图片领取已失效：{item.image_id}")
         payload = _payload(item, pred, backend, precision=precision,
                            fingerprint=fingerprint)
+        if (artist_rule and artist_rule.enabled and artist_rule.force_inject and artist_rule.inject_tags
+                and item.artist_source == 'table' and item.artist):
+            from .artist import format_tag
+            from .artist_reinject import force_tags
+            tag = format_tag(item.artist, artist_rule)
+            names = force_tags(payload['tags'], tag)
+            payload.update(tag=', '.join(names), tags=names, artist=item.artist, artist_tag=tag,
+                           artist_source='table', artists=list(item.artists or (item.artist,)))
         hair = getattr(backend, "hair_batch", None)
         if hair is not None:
             payload["_hair_scores"] = pred.hair_scores

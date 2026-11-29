@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -139,7 +140,7 @@ def missing_weight_files(spec: dict[str, Any],
 
 
 def _gguf_tiers_state(spec: dict[str, Any],
-                      dest: Path) -> tuple[list[str], list[str]]:
+                      dest: Path, *, raw_bytes: int | None = None) -> tuple[list[str], list[str]]:
     """(完好且真有文件的档, 文件在但明显不完整的档)。
 
     只看 `gguf_quants` 的键会骗人：清单里 q6 指着一个早被删掉/改了名的文件时，
@@ -154,12 +155,13 @@ def _gguf_tiers_state(spec: dict[str, Any],
     """
     from . import downloads as dl
 
-    raw_bytes = 0
-    try:
-        if dest.is_dir():
-            raw_bytes = sum(p.stat().st_size for p in dest.glob("*.safetensors"))
-    except OSError:
+    if raw_bytes is None:
         raw_bytes = 0
+        try:
+            if dest.is_dir():
+                raw_bytes = sum(p.stat().st_size for p in dest.glob("*.safetensors"))
+        except OSError:
+            raw_bytes = 0
 
     ready: list[str] = []
     broken: list[str] = []
@@ -240,13 +242,22 @@ def _local_state(kind: str, key: str, dirs: dict[str, str],
     # 能把"本地已有"和"上次没下完"分开，否则用户会以为可以直接用。
     partial = bool(state) and state.get("status") in ("canceled", "error") and exists
     size = 0
+    raw_bytes = 0
+    raw_present = raw_failed = False
     if exists:
         for path in dest.rglob("*"):
+            raw = path.parent == dest and path.match('*.safetensors')
+            raw_present |= raw
             try:
-                if path.is_file():
-                    size += path.stat().st_size
+                info = path.stat()
+                if stat.S_ISREG(info.st_mode):
+                    size += info.st_size
+                if raw:
+                    raw_bytes += info.st_size
             except OSError:
-                pass
+                raw_failed |= raw
+    gguf_ready, gguf_broken = (_gguf_tiers_state(spec, dest, raw_bytes=0 if raw_failed else raw_bytes)
+                               if kind == 'vlm' and isinstance(spec, dict) else ([], []))
     try:
         shown = str(dest.relative_to(dl.ROOT)).replace("\\", "/")
     except ValueError:
@@ -262,14 +273,12 @@ def _local_state(kind: str, key: str, dirs: dict[str, str],
         "download": state,
         "missing_files": missing,
         # 哪些 GGUF 档真的有文件（页面上"已压"标记的依据）
-        "gguf_ready": (_gguf_tiers_on_disk(spec, dest)
-                       if kind == "vlm" and isinstance(spec, dict) else []),
+        "gguf_ready": gguf_ready,
         # 文件在、但大小明显不对的档（量化中断留下的半截），不能当"已压"
-        "gguf_broken": (_gguf_tiers_state(spec, dest)[1]
-                        if kind == "vlm" and isinstance(spec, dict) else []),
+        "gguf_broken": gguf_broken,
         # 有没有**原始权重**（safetensors）。只有 NL 有这个区别：tag 的目录里
         # 就是权重本身，没有"原始/量化产物"之分，所以不给这个字段。
-        **({"raw_ready": _has_raw_weights(dest)} if kind == "vlm" else {}),
+        **({"raw_ready": (dest / 'config.json').is_file() and raw_present} if kind == "vlm" else {}),
         "ready": exists and not missing,
     }
 
@@ -381,12 +390,16 @@ def catalog() -> dict[str, Any]:
     ]
     p = overlay_path()
     from . import downloads as dl
-    from . import review_models
+    from . import review_models, torii_service
+
+    review = review_models.catalog()
+    torii = torii_service.model_entry(next(item for item in review if item["key"] == torii_service.KEY))
 
     return {
         "vlm": vlm,
         "tag": tag,
-        "review": review_models.catalog(),
+        "review": review,
+        "torii": torii,
         "base_vlm": base_vlm,
         "base_tag": base_tag,
         "overlay": str(p),

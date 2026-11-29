@@ -238,12 +238,13 @@ function DepRow({
   )
 }
 
-export function Deps() {
+export function Deps({ embedded = false }: { embedded?: boolean }) {
   const [state, setState] = useState<DepState | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [pending, setPending] = useState('')
   const [loading, setLoading] = useState(false)
   const [showLog, setShowLog] = useState(true)
+  const [onlyIssues, setOnlyIssues] = useState(false)
   // 选中的 torch 轮子档位：'' / 'auto' = 按本机推荐。只对这一页的 torch 两行
   // 生效，不写进配置——它是"这一次装哪个轮子"的选择，不是全局口径。
   const [torchVariant, setTorchVariant] = useState('auto')
@@ -404,78 +405,97 @@ export function Deps() {
     ),
   ].join(' / ')
 
-  return (
-    <div className="mx-auto lx-page-enter flex max-w-6xl flex-col gap-3.5">
-      <PageHeader
-        icon={<PackageCheck size={17} />}
-        eyebrow={state?.python ? `装到 ${state.python}` : '读清单中'}
-        title="依赖检测"
-        actions={
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              className="lx-btn-ghost inline-flex items-center gap-1.5"
-              disabled={!!running || !installedCount}
-              title={
-                checked
-                  ? '元数据在、包却坏了（下载中断、DLL 被删）也会被判出来'
-                  : '逐个真正 import 一遍，验证包是能用的'
-              }
-              onClick={() => void bulk('verify')}
-            >
-              {pending === 'bulk:verify' || (running && job?.action === 'verify') ? (
-                <Loader2 size={14} className="animate-spin" />
-              ) : (
-                <ShieldCheck size={14} />
-              )}
-              检查完整性
-            </button>
-            <button
-              type="button"
-              className="lx-btn-ghost inline-flex items-center gap-1.5 text-lx-danger"
-              disabled={!!running || !installedCount}
-              title="卸载清单里所有已装的包，环境退回裸解释器"
-              onClick={() => void bulk('uninstall')}
-            >
-              <Trash2 size={14} /> 卸载全部
-            </button>
-            <button
-              type="button"
-              className="lx-btn-primary inline-flex items-center gap-1.5"
-              disabled={!!running || !canInstall}
-              title={
-                canInstall
-                  ? `装上这 ${canInstall} 个缺失的包（不动版本不符的；下面各附加依赖组用组内的「安装本组」）`
-                  : blocked
-                    ? `缺的 ${blocked} 个只有 ${blockedPlatforms || '别的系统'} 版，这台机器装上也是坏的`
-                    : '没有缺失的包'
-              }
-              onClick={() => void bulk('missing')}
-            >
-              {pending === 'bulk:missing' || (running && job?.action === 'install-missing') ? (
-                <Loader2 size={14} className="animate-spin" />
-              ) : (
-                <Download size={14} />
-              )}
-              安装缺失
-              {canInstall ? (
-                <span className="rounded-full bg-lx-on-accent/20 px-1.5 text-[10.5px] tabular-nums">
-                  {canInstall}
-                </span>
-              ) : null}
-            </button>
-            <button
-              type="button"
-              className="lx-btn-ghost inline-flex items-center gap-1.5"
-              disabled={loading || running}
-              onClick={() => void load()}
-            >
-              <RefreshCw size={14} className={loading || running ? 'animate-spin' : undefined} />
-              刷新
-            </button>
-          </div>
+  const depActions = (
+    <div className="flex flex-wrap items-center gap-2">
+      <button
+        type="button"
+        className={`lx-btn-ghost inline-flex items-center gap-1.5 ${onlyIssues ? 'border-lx-accent text-lx-accent' : ''}`}
+        aria-pressed={onlyIssues}
+        onClick={() => setOnlyIssues((v) => !v)}
+      >
+        只看异常/缺失
+      </button>
+      <button
+        type="button"
+        className="lx-btn-ghost inline-flex items-center gap-1.5"
+        disabled={!!running || !installedCount}
+        title={
+          checked
+            ? '元数据在、包却坏了（下载中断、DLL 被删）也会被判出来'
+            : '逐个真正 import 一遍，验证包是能用的'
         }
-      />
+        onClick={() => void bulk('verify')}
+      >
+        {pending === 'bulk:verify' || (running && job?.action === 'verify') ? (
+          <Loader2 size={14} className="animate-spin" />
+        ) : (
+          <ShieldCheck size={14} />
+        )}
+        检查完整性
+      </button>
+      <button
+        type="button"
+        className="lx-btn-ghost inline-flex items-center gap-1.5 text-lx-danger"
+        disabled={!!running || !installedCount}
+        title="卸载清单里所有已装的包，环境退回裸解释器"
+        onClick={() => void bulk('uninstall')}
+      >
+        <Trash2 size={14} /> 卸载全部
+      </button>
+      <button
+        type="button"
+        className="lx-btn-primary inline-flex items-center gap-1.5"
+        disabled={!!running || !canInstall}
+        title={
+          canInstall
+            ? `装上这 ${canInstall} 个缺失的包（不动版本不符的；下面各附加依赖组用组内的「安装本组」）`
+            : blocked
+              ? `缺的 ${blocked} 个只有 ${blockedPlatforms || '别的系统'} 版，这台机器装上也是坏的`
+              : '没有缺失的包'
+        }
+        onClick={() => void bulk('missing')}
+      >
+        {pending === 'bulk:missing' || (running && job?.action === 'install-missing') ? (
+          <Loader2 size={14} className="animate-spin" />
+        ) : (
+          <Download size={14} />
+        )}
+        安装缺失
+        {canInstall ? (
+          <span className="rounded-full bg-lx-on-accent/20 px-1.5 text-[10.5px] tabular-nums">
+            {canInstall}
+          </span>
+        ) : null}
+      </button>
+      <button
+        type="button"
+        className="lx-btn-ghost inline-flex items-center gap-1.5"
+        disabled={loading || running}
+        onClick={() => void load()}
+      >
+        <RefreshCw size={14} className={loading || running ? 'animate-spin' : undefined} />
+        刷新
+      </button>
+    </div>
+  )
+
+  return (
+    <div className={embedded ? 'flex flex-col gap-3.5' : 'mx-auto lx-page-enter flex max-w-6xl flex-col gap-3.5'}>
+      {embedded ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="truncate font-mono text-[11px] text-lx-muted">
+            {state?.python ? `Python: ${state.python}` : '读清单中'}
+          </span>
+          {depActions}
+        </div>
+      ) : (
+        <PageHeader
+          icon={<PackageCheck size={17} />}
+          eyebrow={state?.python ? `装到 ${state.python}` : '读清单中'}
+          title="依赖检测"
+          actions={depActions}
+        />
+      )}
 
       {error && <ErrorBox error={error} title="操作没有成功" />}
 
@@ -596,6 +616,10 @@ export function Deps() {
                 .flatMap((i) => i.platforms ?? []),
             ),
           ].join(' / ')
+          const visibleItems = onlyIssues
+            ? group.items.filter((i) => i.status !== 'ok')
+            : group.items
+          if (onlyIssues && visibleItems.length === 0) return null
           return (
             <section key={group.key} className="lx-sheet overflow-hidden">
               <SheetHead
@@ -636,7 +660,7 @@ export function Deps() {
                 }
               />
               <div className="border-t border-lx">
-                {group.items.map((item) => (
+                {visibleItems.map((item) => (
                   <DepRow
                     key={item.name}
                     item={item}
@@ -660,38 +684,30 @@ export function Deps() {
         )
       )}
 
-      <p className="px-1 text-[10.5px] leading-relaxed text-lx-dim">
-        改动只影响 <span className="font-mono">env\python</span> 这个环境，不需要重跑 install.bat。
-        装卸完成后建议重启打标器——当前进程里已经加载的模块不会因为卸载而消失。
-        {state?.torch_index ? (
-          <>
-            <br />
-            {torchVariant && torchVariant !== 'auto' ? (
-              <>
-                已选轮子档位：
-                <span className="font-mono">
-                  {state.torch_options?.find((v) => v.key === torchVariant)?.index ?? state.torch_index}
-                </span>
-                （点 torch 那一行的「档位」可换回自动）
-              </>
-            ) : (
-              <>
-                torch / torchvision 走 PyTorch 索引：
-                <span className="font-mono">{state.torch_index}</span>
-                （本机推荐；页面只给建议，换档位在 torch 那一行）
-              </>
-            )}
-          </>
-        ) : null}
-        {/* 退到 CPU 版时必须说清为什么：页面上一切正常，只是慢十倍，
-            不说一句用户只会以为这软件就这速度。 */}
-        {state?.torch_note ? (
-          <>
-            <br />
-            <span className="text-lx-warning">{state.torch_note}</span>
-          </>
-        ) : null}
-      </p>
+      {state && onlyIssues && state.groups.every((g) => g.items.every((i) => i.status === 'ok')) && (
+        <SectionPanel title="全部正常">
+          <p className="text-xs text-lx-success">所有依赖状态正常，无异常或缺失项。</p>
+        </SectionPanel>
+      )}
+
+      {state?.torch_note && (
+        <p className="px-1 text-[11px] leading-relaxed text-lx-warning">{state.torch_note}</p>
+      )}
+
+      <details className="px-1 text-[10.5px] text-lx-dim">
+        <summary className="cursor-pointer select-none hover:text-lx-muted">环境与索引说明</summary>
+        <p className="mt-1.5 leading-relaxed">
+          改动仅作用于 <span className="font-mono">env\python</span>，装卸后建议重启服务。
+          {state?.torch_index ? (
+            <>
+              <br />
+              PyTorch 索引：<span className="font-mono">{torchVariant && torchVariant !== 'auto'
+                ? (state.torch_options?.find((v) => v.key === torchVariant)?.index ?? state.torch_index)
+                : state.torch_index}</span>
+            </>
+          ) : null}
+        </p>
+      </details>
     </div>
   )
 }

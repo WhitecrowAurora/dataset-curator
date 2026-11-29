@@ -119,7 +119,7 @@ class HairBatch:
     def finish(self, should_stop=lambda: False, *, out_dir=None):
         ids = self.service.store.job_ids(self.job_id)
         self.service.run_records(ids, should_stop, writeback_results=False)
-        with self.service.writeback_lock:
+        with self.service.writeback_lock, self.service.store.session():
             records = {key: self.service.store.get(key) for key in ids}
             if out_dir is None:
                 writeback_many(records, self.service.store)

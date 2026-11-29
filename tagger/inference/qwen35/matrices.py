@@ -31,17 +31,33 @@ def inverse_heads(value, dim, key_heads, value_heads, head_dim):
     return value.transpose(dim, dim + 1).reshape(shape)
 
 
+def _reorder_q6_rows(packed, order, rows):
+    # Move complete blocks, including both scale levels; K order is unchanged.
+    padded_rows = packed.shape[0] * 32
+    if rows != padded_rows:
+        order = torch.cat((order, torch.arange(rows, padded_rows, device=order.device)))
+    selected = packed[order // 32, :, :, order % 32]
+    return selected.reshape(-1, 32, *packed.shape[1:3]).permute(0, 2, 3, 1).contiguous()
+
+
 class HeadProjection(nn.Module):
     def __init__(self, matrix, order, *, input_order=False):
         super().__init__()
         self.matrix = matrix
+        if (not input_order and isinstance(matrix, GGUFMatrix) and matrix.optimized
+                and matrix.kernel_kind == "Q6_K_REPACKED"):
+            matrix.packed = _reorder_q6_rows(matrix.packed, order, matrix.out_features)
+            order = None
         self.register_buffer("order", order)
         self.input_order = input_order
+
+    def reorder_output(self, value):
+        return value if self.order is None else value.index_select(-1, self.order)
 
     def forward(self, value):
         if self.input_order:
             return self.matrix(value.index_select(-1, self.order))
-        return self.matrix(value).index_select(-1, self.order)
+        return self.reorder_output(self.matrix(value))
 
 
 class QuantizedEmbedding(nn.Module):

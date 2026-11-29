@@ -144,7 +144,6 @@ def poll(store, dispatch, body):
                     c.execute("INSERT INTO managed_policy(device_id,desired,pause_reason) VALUES(?,'running','')"
                               " ON CONFLICT(device_id) DO UPDATE SET desired='running',pause_reason=''"
                               " WHERE managed_policy.pause_reason='failure'", (device_id,))
-                    c.execute('UPDATE devices SET queue_only=0 WHERE device_id=?', (device_id,))
         for result in results:
             if (not isinstance(result, dict) or not isinstance(result.get("id"), str)
                     or type(result.get("seq")) is not int or result["seq"] > seq
@@ -261,6 +260,13 @@ def view(store, device_id=None):
             policy = c.execute("SELECT * FROM managed_policy WHERE device_id=?", (row['device_id'],)).fetchone()
             item.update(**(dict(policy) if policy else {'desired': 'paused'}), automation_error=row['automation_error'])
             item.update({k: json.loads(row[k]) for k in ("state", "config", "capabilities")})
+            review = item['state'].get('artist_review')
+            if device_id and isinstance(review, dict):
+                detail = c.execute("SELECT r.report FROM lease_artist_reviews r JOIN leases l USING(lease_id)"
+                                   " WHERE l.device_id=? AND l.status='open' AND r.status='pending' AND r.lease_id=?",
+                                   (device_id, review.get('lease_id'))).fetchone()
+                if detail:
+                    review.update(json.loads(detail['report']))
             item['leases'] = [{"lease_id": lease['lease_id'], "repo": lease['repo'], "package": lease['pkg'],
                                "kind": lease['kind'], "beat_ago_s": round(now - (lease['last_beat_at'] or lease['issued_at']), 1),
                                "progress": json.loads(lease['progress_json'] or '{}')}
@@ -297,7 +303,7 @@ def enqueue(store, body, actor):
     force = body.get('force_continue', False)
     if type(force) is not bool or force and action != 'start':
         raise ManagedError('强制继续只能用于开始指令')
-    if action not in ("start", "stop", "check", "configure", "probe") or not isinstance(changes, dict):
+    if action not in ("start", "stop", "check", "configure", "probe", "artist_review") or not isinstance(changes, dict):
         raise ManagedError("本机配置已锁定，仅支持开始、停止和历史检查")
     if action in ("start", "stop") and changes:
         raise ManagedError("本机配置已锁定，启停指令不能修改执行环境")
@@ -309,6 +315,9 @@ def enqueue(store, body, actor):
             raise ManagedError('画师补注入指令缺少有效画师表配置')
     if action == "stop" and changes:
         raise ManagedError("停止指令不能包含配置")
+    if action == 'artist_review' and (set(changes) != {'policy', 'lease_id'}
+            or changes.get('policy') not in ('ignore', 'force') or not isinstance(changes.get('lease_id'), str)):
+        raise ManagedError('画师冲突处理指令格式不正确')
     now = time.time()
     with transaction(store) as c:
         active = current(c, device_id)
@@ -340,6 +349,15 @@ def enqueue(store, body, actor):
                             " ORDER BY seq", (session,)).fetchall()
         if len(pending) >= 64 and action != 'stop':
             raise ManagedError("待处理指令过多，请等待设备执行", 409)
+        if action == 'artist_review':
+            if action not in json.loads(active['capabilities']).get('actions', []):
+                raise ManagedError('请先升级客户端以支持画师冲突一键处理', 409)
+            state = json.loads(active['state'])
+            if pending or state.get('running') or state.get('preparing') or state.get('history_running'):
+                raise ManagedError('设备正在处理任务，请等待本轮结束', 409)
+            if not c.execute("SELECT 1 FROM leases WHERE lease_id=? AND device_id=? AND kind='active' AND status='open'",
+                             (changes['lease_id'], device_id)).fetchone():
+                raise ManagedError('指定分片已不属于本设备的当前租约', 409)
         if action in ('configure', 'probe'):
             from .tuning import validate
             validate(action, changes, json.loads(active['config']), json.loads(active['capabilities']))

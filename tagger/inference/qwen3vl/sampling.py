@@ -26,10 +26,10 @@ class Sampling:
 
 def sample(logits, history, options: Sampling, generator):
     scores = logits.float().clone()
-    if options.repeat_penalty != 1 and options.repeat_last_n and history:
+    if options.repeat_penalty != 1 and options.repeat_last_n and len(history):
         # Gather from the unmodified scores first: repeated ids get the same
         # penalized value, so they need no dynamic-size CUDA unique operation.
-        ids = torch.tensor(history[-options.repeat_last_n:], device=scores.device)
+        ids = torch.as_tensor(history[-options.repeat_last_n:], device=scores.device, dtype=torch.long)
         seen = scores[ids]
         scores[ids] = torch.where(seen > 0, seen / options.repeat_penalty, seen * options.repeat_penalty)
     if options.temperature == 0:
@@ -43,7 +43,7 @@ def sample(logits, history, options: Sampling, generator):
     if options.top_p < 1:
         values, order = probs.sort(descending=True)
         values.masked_fill_(values.cumsum(-1) - values >= options.top_p * values.sum(), 0)
-        return order[torch.multinomial(values, 1, generator=generator)[0]]
+        return order.gather(0, torch.multinomial(values, 1, generator=generator)).squeeze(0)
     return torch.multinomial(probs, 1, generator=generator)[0]
 
 
@@ -53,6 +53,7 @@ class BatchSampler:
         self.greedy = None
         self.preparation = None
         self.probabilities = None
+        self.replay = None
 
     def __call__(self, logits, histories, options, generators, active):
         if (self.optimized and logits.is_cuda and logits.stride(-1) == 1
@@ -70,7 +71,7 @@ class BatchSampler:
             from .kernels.sampling_prepare import SamplingPreparation
             from .sampling_batch import sample_batch
 
-            if self.preparation is None:
+            if self.preparation is None or not self.preparation.matches(logits):
                 self.preparation = SamplingPreparation(logits)
             graph = None
             if all(option.temperature > 0 and not option.top_k and not option.min_p
@@ -84,6 +85,12 @@ class BatchSampler:
                     self.probabilities = ProbabilityGraph(logits.float(), top_p)
                 graph = self.probabilities
             return sample_batch(logits, histories, options, generators, active, self.preparation, graph)
+        if logits.is_cuda:
+            from .sampling_replay import SamplingReplay
+
+            if self.replay is None or not self.replay.matches(logits):
+                self.replay = SamplingReplay(logits)
+            return self.replay(logits, histories, options, generators, active)
         return torch.stack([sample(logits[i], history, option, generator) if enabled
                             else logits.new_zeros((), dtype=torch.long)
                             for i, (history, option, generator, enabled) in

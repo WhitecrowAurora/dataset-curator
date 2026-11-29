@@ -8,7 +8,7 @@ class ArtistPrefixConflict(ValueError):
     def __init__(self, body):
         found = template_prefix(body)
         self.prefix = body[:found[0]].rstrip('，, ') if found else body[:160]
-        super().__init__('旧画师前缀与仓库画师表不一致或格式不完整；请核对后使用强制重新注入')
+        super().__init__('原有画师前缀与画师表不一致或格式不完整；核对后可用「按表覆盖画师并上报」处理')
 
 
 def payload(raw):
@@ -37,13 +37,34 @@ def template_prefix(body):
     """只识别既有注入句式的完整画师段，不从普通正文猜作者。"""
     patterns = (
         r'^In the style of (?P<names>@[^@,，\n]+(?:, @[^@,，\n]+)*(?: and @[^@,，\n]+)?)(?:,\s*|，)',
-        r'^使用 (?P<names>@[^@、，\n]+(?:、@[^@、，\n]+)*) 的风格(?:，|, |$)',
+        r'^使用 (?P<names>@[^@、，\n]+(?:、@[^@、，\n]+)*)[ \t]*的风格(?:，|,[ \t]*|$)',
     )
     for pattern in patterns:
         match = re.match(pattern, body)
         if match:
-            return match.end(), re.split(r', @| and @|、@', match['names'][1:])
+            return match.end(), [name.strip() for name in re.split(r', @| and @|、@', match['names'][1:])]
     return None
+
+
+def force_body(text):
+    """去掉可定界的画师前缀，正文里的署名、引文和 @ 提及保留。"""
+    body = text.lstrip()
+    while body:
+        found = template_prefix(body)
+        if found:
+            body = body[found[0]:].lstrip()
+            continue
+        # 裸 @标签必须是独立的逗号项；不能把普通英文句子截到下一个逗号。
+        bare = re.match(r'^@[^\s@,，]+\s*[,，]\s*', body)
+        if not bare:
+            break
+        body = body[bare.end():]
+    return body
+
+
+def force_tags(tags, artist_tag):
+    """TAG 中独立的 @ 项是画师绑定，正文标签的拼写和顺序保留。"""
+    return [artist_tag, *(t for t in tags if t != artist_tag and not t.startswith('@'))]
 
 
 def apply(raw, names, part, *, source, force=False, fit=None, review=False):
@@ -69,9 +90,10 @@ def apply(raw, names, part, *, source, force=False, fit=None, review=False):
         artist_tag = templates.tag_of(names[0])
         old_tags = {templates.tag_of(n) for n in old}
         if not force and old_tags and artist_tag not in old_tags and any(t in old_tags for t in tags):
+            if review:
+                raise ArtistPrefixConflict(', '.join(t for t in tags if t in old_tags))
             return raw, False
-        tags = [t for t in tags if t != artist_tag and (not force or t not in old_tags)]
-        result['tags'] = [artist_tag, *tags]
+        result['tags'] = force_tags(tags, artist_tag) if force else [artist_tag, *(t for t in tags if t != artist_tag)]
         result[key] = ', '.join(result['tags'])
     else:
         prefix = templates.render(names, lang)
@@ -80,6 +102,7 @@ def apply(raw, names, part, *, source, force=False, fit=None, review=False):
         fitted = not fit or (type(budget.get('tokens')) is int
                              and budget['tokens'] <= min(budget.get('limit',512),512))
         if (clean != body and not clean.startswith(('In the style of @', '使用 @'))
+                and (not force or force_body(clean) == clean)
                 and strip_prefix(clean,names) == clean
                 and result.get('artist_injected') == 'template'
                 and result.get('artist_table_source') == source
@@ -102,6 +125,11 @@ def apply(raw, names, part, *, source, force=False, fit=None, review=False):
             if found and (force or all(templates.tag_of(n) in templates.pick(names) for n in found[1])):
                 body = body[found[0]:].lstrip()
                 continue
+            if force:
+                clean = force_body(body)
+                if clean != body:
+                    body = clean
+                    continue
             if body.startswith(('In the style of @', '使用 @')):
                 raise ArtistPrefixConflict(body)
             break

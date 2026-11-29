@@ -24,7 +24,10 @@ import { DownloadNetwork } from '../components/center/DownloadNetwork'
 import { OfflineTasks } from '../components/center/OfflineTasks'
 import { DispatchPlans } from '../components/center/DispatchPlans'
 import { HistoryArtifacts } from '../components/center/HistoryArtifacts'
+import { RepositoryLeaderboard } from '../components/center/RepositoryLeaderboard'
 import { ChoiceGrid, ErrorBox, ToggleRow } from '../components/ui/controls'
+import { HardwareGuardControls } from '../components/ui/HardwareGuardControls'
+import { LiveDutySlider } from '../components/ui/LiveDutySlider'
 import { failureAdvice, httpUrlError, localServiceUrlError, latestCenterFailure } from '../lib/guidance'
 import { useFolderPicker } from '../components/FolderPicker'
 import {
@@ -79,7 +82,7 @@ export function Center({ onLinked }: { onLinked?: () => void }) {
   const [busy, setBusy] = useState('')
   const [serviceLog, setServiceLog] = useState<{ path: string; tail: string[] } | null>(null)
   const [logLocation, setLogLocation] = useState('')
-  const [section, setSection] = useState('work')
+  const [section, setSection] = useState('leases')
   // 身份三项是**草稿**：存下来的值只在第一次拉到时灌进来。否则用户改了一半
   // 又被轮询覆盖回去，会以为输入框坏了。
   const [server, setServer] = useState('')
@@ -102,9 +105,20 @@ export function Center({ onLinked }: { onLinked?: () => void }) {
   const [downloadProxyMode, setDownloadProxyMode] = useState<ProxyMode | 'center'>('auto')
   const [downloadProxyUrl, setDownloadProxyUrl] = useState('')
   const [autoUpload, setAutoUpload] = useState(true)
+  const [artistPolicy, setArtistPolicy] = useState<'force' | 'pause' | 'ignore'>('force')
   const [autoStartOnConnect, setAutoStartOnConnect] = useState(true)
+  const [guard, setGuard] = useState(true)
+  const [guardPolicy, setGuardPolicy] = useState<Record<string, number>>({})
+  const [guardDefaults, setGuardDefaults] = useState<Record<string, number> | null>(null)
+  const [touched, setTouched] = useState<Set<string>>(new Set())
+  const touch = (k: string) =>
+    setTouched((prev) => (prev.has(k) ? prev : new Set(prev).add(k)))
   const seeded = useRef(false)
   const folder = useFolderPicker()
+
+  useEffect(() => {
+    api.defaults().then((d) => setGuardDefaults(d.guard ?? null)).catch(() => undefined)
+  }, [])
 
   const pull = useCallback(async () => {
     try {
@@ -130,7 +144,10 @@ export function Center({ onLinked }: { onLinked?: () => void }) {
         setDlConns(String(s.config.download_conns ?? 4))
         setCdnProbe(s.config.cdn_probe ?? true)
         setAutoUpload(s.config.auto_upload ?? true)
+        setArtistPolicy(s.config.artist_conflict_policy ?? (s.config.ignore_artist_conflicts ? 'ignore' : 'force'))
         setAutoStartOnConnect(s.config.auto_start_on_connect ?? true)
+        setGuard(s.config.guard ?? true)
+        setGuardPolicy(s.config.guard_policy ?? {})
       }
       if (s.runtime?.active && s.runtime.hosting_mode === 'passive') {
         setExecution(Object.fromEntries(Object.keys(DEFAULT_EXECUTION).map((key) =>
@@ -177,13 +194,15 @@ export function Center({ onLinked }: { onLinked?: () => void }) {
   const running = Boolean(state?.runtime?.active || state?.runtime?.preparing || state?.running || state?.history?.running)
   const releasing = Boolean(state?.release?.running)
   const ident = state?.identity ?? {}
-  const serverNotice = seeded.current ? httpUrlError(server, '调度中心地址') : ''
-  const idNotice = seeded.current && !userId.trim() ? '请填写用户 ID，调度中心按这个 ID 记录产出。' : ''
+  const serverNotice = seeded.current ? httpUrlError(server, '调度中心地址', { required: touched.has('server') }) : ''
+  const idNotice = seeded.current && touched.has('userId') && !userId.trim() ? '请填写用户 ID，调度中心按这个 ID 记录产出。' : ''
   const proxyNotice = proxyMode === 'custom' ? httpUrlError(proxyUrl, '代理地址') : ''
   const downloadProxyNotice = downloadProxyMode === 'custom' ? httpUrlError(downloadProxyUrl, '下载代理地址') : ''
   const serviceNotice = seeded.current && mode !== 'tag'
-    ? httpUrlError(tagUrl, '推理服务地址') || (execution.inference_source === 'local' ? localServiceUrlError(tagUrl) : '') : ''
-  const outNotice = seeded.current && !outDir.trim() ? '请选择产物目录，下载的分片和打标结果会保存到这里。' : ''
+    ? httpUrlError(tagUrl, '推理服务地址', { required: touched.has('tagUrl') })
+      || (tagUrl.trim() && execution.inference_source === 'local' ? localServiceUrlError(tagUrl) : '')
+    : ''
+  const outNotice = seeded.current && touched.has('outDir') && !outDir.trim() ? '请选择产物目录，下载的分片和打标结果会保存到这里。' : ''
   const runtimeFailure = state?.runtime?.error || (state?.runtime?.status === 'failed' ? state.runtime.message || '本轮调度执行失败' : '')
   const failureDetail = state?.runtime?.error || (runtimeFailure && state?.last_rc != null ? latestCenterFailure(state.log) : '') || runtimeFailure
   // 打标服务与产物目录空着就不让开始：后端对空串是"保持原值"（免得把配置
@@ -199,24 +218,27 @@ export function Center({ onLinked }: { onLinked?: () => void }) {
     hosting_mode: 'passive' as const, wait: false, idle_timeout: 0, max_packages: Number(maxPkgs || 0),
     download_conns: Math.max(1, Math.min(16, Number(dlConns) || 4)),
     cdn_probe: cdnProbe, parts_pref: partsPref, auto_upload: autoUpload, auto_start_on_connect: autoStartOnConnect,
+    artist_conflict_policy: artistPolicy,
     proxy_mode: proxyMode, proxy_url: proxyUrl,
     download_proxy_mode: downloadProxyMode, download_proxy_url: downloadProxyUrl,
+    guard, guard_policy: guard ? guardPolicy : {},
     remember_hf: rememberHf, ...(hfToken.trim() ? { hf_token: hfToken.trim() } : {}),
   })
 
   return (
-    <div className="mx-auto flex max-w-5xl flex-col gap-5">
+    <div className="mx-auto lx-page-enter flex max-w-6xl flex-col gap-3.5">
       <PageHeader
         icon={<CircleDot size={18} />}
         eyebrow="局域网协作"
         title="调度中心"
         badges={
-          running ? (
+          <>{state?.client_version && <StatusChip tone="neutral">客户端 {state.client_version}</StatusChip>}
+          {running ? (
             <StatusChip tone="success">{state?.running ? `运行中 · ${fmtUptime(state?.uptime_s ?? 0)}`
               : state?.runtime?.hosting_mode === 'passive' ? '托管中' : '准备中'}</StatusChip>
           ) : (
             <StatusChip tone="neutral">已停止</StatusChip>
-          )
+          )}</>
         }
         actions={
           <button
@@ -230,7 +252,10 @@ export function Center({ onLinked }: { onLinked?: () => void }) {
         }
       />
 
-      <ExecutionMonitor state={state} unavailable={Boolean(pollError)} />
+      <ExecutionMonitor state={state} unavailable={Boolean(pollError)} onOpenConnection={() => {
+        setSection('connection')
+        requestAnimationFrame(() => document.getElementById('center-connection-settings')?.scrollIntoView({ block: 'start' }))
+      }} />
 
       {(actionError || pollError) && <ErrorBox error={actionError || pollError}
         nextStep={failureAdvice(actionError || pollError, 'center')} />}
@@ -241,13 +266,7 @@ export function Center({ onLinked }: { onLinked?: () => void }) {
             setSection('records')
             requestAnimationFrame(() => document.getElementById('center-logs')?.scrollIntoView({ block: 'start' }))
           }}>查看调度日志</button>} />}
-      <CenterOverview state={state} />
 
-      <ExecutionStatus state={state} busy={Boolean(busy) || releasing}
-        onResume={() => void act('resume', () => api.centerStart({}))}
-        onForceContinue={() => void act('force', () => api.centerStart({force_continue: true}))} />
-      <LeasePanel state={state} busy={Boolean(busy)} onRelease={(id, kind) => void act('release', () => api.centerRelease(id, kind))} />
-      <DispatchPlans connected={!!ident.device_id} locked={running || Boolean(state?.history?.running) || releasing || Boolean(busy)} onApplied={() => { seeded.current = false; void pull() }} />
       <SectionPanel
         title="接单控制"
         description="退出托管保留租约 48 小时；归还分片请点停止并释放"
@@ -300,7 +319,16 @@ export function Center({ onLinked }: { onLinked?: () => void }) {
         {startBlocked && <p className="mt-2 text-xs text-lx-warning">{startBlocked}</p>}
       </SectionPanel>
 
+      <CenterOverview state={state} />
+
       <FormSections label="调度中心选项分类" value={section} onChange={setSection} sections={[
+        { id: 'leases', title: '任务与分派', content: (<>
+          <ExecutionStatus state={state} busy={Boolean(busy) || releasing}
+            onResume={() => void act('resume', () => api.centerStart({}))}
+            onForceContinue={() => void act('force', () => api.centerStart({force_continue: true}))} />
+          <LeasePanel state={state} busy={Boolean(busy)} onRelease={(id, kind) => void act('release', () => api.centerRelease(id, kind))} />
+          <DispatchPlans connected={!!ident.device_id} locked={running || Boolean(state?.history?.running) || releasing || Boolean(busy)} onApplied={() => { seeded.current = false; void pull() }} />
+        </>) },
         { id: 'work', title: '接单与托管', content: (<>
           <SectionPanel title="接单与托管">
             <SettingRow label="产出模式">
@@ -372,6 +400,7 @@ export function Center({ onLinked }: { onLinked?: () => void }) {
           </SectionPanel>
         </>) },
         { id: 'connection', title: '连接与账号', content: (<>
+          <div id="center-connection-settings" />
           <SectionPanel
                   title="连接与账号"
                   description={running ? '运行中不可修改' : undefined}
@@ -386,7 +415,11 @@ export function Center({ onLinked }: { onLinked?: () => void }) {
                       value={server}
                       aria-label="调度中心地址"
                       aria-invalid={Boolean(serverNotice)}
-                      onChange={(e) => setServer(e.target.value)}
+                      onChange={(e) => {
+                        touch('server')
+                        setServer(e.target.value)
+                      }}
+                      onBlur={() => touch('server')}
                       placeholder="http://1.2.3.4:31831"
                       spellCheck={false}
                       disabled={running}
@@ -402,7 +435,11 @@ export function Center({ onLinked }: { onLinked?: () => void }) {
                       value={userId}
                       aria-label="用户 ID"
                       aria-invalid={Boolean(idNotice)}
-                      onChange={(e) => setUserId(e.target.value)}
+                      onChange={(e) => {
+                        touch('userId')
+                        setUserId(e.target.value)
+                      }}
+                      onBlur={() => touch('userId')}
                       placeholder="zhangsan"
                       spellCheck={false}
                       disabled={running}
@@ -426,7 +463,7 @@ export function Center({ onLinked }: { onLinked?: () => void }) {
                       <button
                         type="button"
                         className="lx-btn-primary shrink-0"
-                        disabled={running || Boolean(busy) || Boolean(serverNotice || idNotice || proxyNotice)}
+                        disabled={running || Boolean(busy) || Boolean(proxyNotice) || Boolean(httpUrlError(server, '调度中心地址')) || !userId.trim()}
                         onClick={() =>
                           void act('login', async () => {
                             await api.centerConfigure(payload())
@@ -509,7 +546,11 @@ export function Center({ onLinked }: { onLinked?: () => void }) {
               <input
                 className="lx-input font-mono text-xs"
                 value={tagUrl}
-                onChange={(e) => setTagUrl(e.target.value)}
+                onChange={(e) => {
+                  touch('tagUrl')
+                  setTagUrl(e.target.value)
+                }}
+                onBlur={() => touch('tagUrl')}
                 placeholder="http://127.0.0.1:8000"
                 spellCheck={false}
                 disabled={running}
@@ -519,6 +560,27 @@ export function Center({ onLinked }: { onLinked?: () => void }) {
             </SettingRow>}
           </SectionPanel>
         </>) },
+        { id: 'guard', title: '硬件保护', content: (<>
+          <SectionPanel
+            title="硬件保护"
+          >
+            {running && guard && <>
+              <LiveDutySlider initial={guardPolicy.duty_cycle ?? guardDefaults?.duty_cycle ?? 0.7} feedback={state?.live_duty}
+                onSaved={duty_cycle => setGuardPolicy(prev => ({...prev, duty_cycle}))} />
+              {state?.runtime.telemetry?.gpus?.map(g => <p key={g.device} className="text-xs text-lx-muted">{g.name} · 实测 GPU 使用率 {g.util >= 0 ? g.util + '%' : '—'}</p>)}
+            </>}
+            <HardwareGuardControls
+              guard={guard}
+              onGuard={setGuard}
+              guardPolicy={guardPolicy}
+              onPolicy={setGuardPolicy}
+              defaultsGuard={guardDefaults}
+              disabled={running}
+              hideDuty={running}
+              policyTitle="阈值"
+            />
+          </SectionPanel>
+        </>) },
         { id: 'delivery', title: '下载与交付', content: (<>
           <SectionPanel title="下载与交付">
             <SettingRow label="产物目录" notice={outNotice}>
@@ -526,7 +588,11 @@ export function Center({ onLinked }: { onLinked?: () => void }) {
                 <input
                   className="lx-input font-mono text-xs"
                   value={outDir}
-                  onChange={(e) => setOutDir(e.target.value)}
+                  onChange={(e) => {
+                    touch('outDir')
+                    setOutDir(e.target.value)
+                  }}
+                  onBlur={() => touch('outDir')}
                   placeholder="work/fox-work"
                   spellCheck={false}
                   disabled={running}
@@ -552,6 +618,11 @@ export function Center({ onLinked }: { onLinked?: () => void }) {
               label="自动回传（推荐）"
             />
             {!autoUpload && <p className="text-xs text-lx-warning">关闭后产物保留在本地，需在「任务与记录」手动上报。</p>}
+            <SettingRow label="画师冲突" description="按分片画师表修正已启用注入的 TAG 或 NL，随后继续验收。">
+              <ChoiceGrid options={['force', 'pause', 'ignore'] as const} value={artistPolicy} onChange={setArtistPolicy}
+                ariaLabel="画师冲突处理" size="sm" disabled={running || Boolean(busy)}
+                renderLabel={v => ({ force: '自动强制注入', pause: '弹窗确认', ignore: '保留原文' })[v]} />
+            </SettingRow>
             <DownloadNetwork mode={downloadProxyMode} address={downloadProxyUrl} onMode={setDownloadProxyMode}
               onAddress={setDownloadProxyUrl} disabled={running} notice={downloadProxyNotice} />
             <AdvancedSettings title="高级：下载连接与 CDN 测速">
@@ -625,6 +696,13 @@ export function Center({ onLinked }: { onLinked?: () => void }) {
             </details>
           </SectionPanel>
         </>) },
+        { id: 'leaderboard', title: '仓库打标统计', content: (
+          <RepositoryLeaderboard
+            key={JSON.stringify([ident.server, ident.user_id, ident.device_id])}
+            active={section === 'leaderboard'}
+            userId={ident.device_id ? ident.user_id : undefined}
+          />
+        ) },
       ]} />
 
       {folder.dialog}

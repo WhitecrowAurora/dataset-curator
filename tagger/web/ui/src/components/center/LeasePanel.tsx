@@ -33,6 +33,7 @@ export function LeasePanel({ state, busy, onRelease }: {
   }, [board, locked, confirmation])
   return <SectionPanel title="持有分片与释放" description="租约续期 48 小时；释放保留本地产物">
     {!board?.ok && <p className="text-xs text-lx-muted">{board?.reason || '连接调度中心后查看租约'}</p>}
+    {board?.stale && <p role="status" className="mt-1 text-xs text-lx-warning">以下为 {Math.floor(board.last_updated_ago ?? 0)} 秒前的租约快照，恢复同步后更新；暂不可释放。</p>}
     {board?.ok && !board.leases?.length && <p className="text-xs text-lx-muted">当前没有租约</p>}
     <div className="divide-y divide-lx">
       {board?.leases?.map(lease => {
@@ -74,7 +75,9 @@ export function LeasePanel({ state, busy, onRelease }: {
               ? next > 0 ? `将在 ${Math.ceil(next)}秒后上报，成功后重置释放时间` : '下一次上报待发送，成功后重置释放时间'
               : state?.running ? '下一轮心跳待安排' : '执行已停止，当前不会自动上报'}
           </p>
-          {heartbeat?.error && heartbeat.running && <p className="mt-1 text-xs text-lx-warning">{heartbeat.error}</p>}
+          {heartbeat?.error && heartbeat.running && !(state?.runtime.active && state.runtime.managed?.connection
+            && heartbeat.error === state.runtime.managed.error) &&
+            <p className="mt-1 text-xs text-lx-warning">{heartbeat.error}</p>}
         </div>
       })}
     </div>

@@ -6,7 +6,43 @@
 
 支持查询总速度、分包总统计、工作区、完整调度配置、设备、分片占用、离线工单与自动派单状态；操作工具支持自动派单启停、用户预派单与撤销、开始／强制继续／停止、TAG批大小／NL并发调整、并发探测、租约释放、离线工单生成与删除。服务器继续检查租约、冲突、预派要求和本机远程并发授权。AI不获得任意HTTP路径、系统命令、上游密钥或离线成员凭据。
 
-当前共 16 个工具，仅查询密钥可见 7 个查询工具。更新后重新连接 AI 客户端刷新列表；连接地址和现有密钥保持有效。
+工具和权限以 `tools/list` 返回的列表为准。更新后重新连接 AI 客户端刷新列表。
+
+图片质量抽查同时支持网页顶部「图片抽查」和本地客户端「冲突与决策 → 偏好与结果核验 → 在线图片质量抽查」。本地填写 `/mcp` 地址及本页签发的独立管理员 MCP 密钥；成员密钥不可用。密钥仅驻留本地 Web 服务内存，断开或退出服务即清除。仅查询管理员密钥可以抽查；修改来源需要查询及操作权限。
+
+新增工具：`center_image_review_sources` 查询配置和索引进度，`center_image_review_configure` 设置来源，`center_image_review_packages` 查询当前结果分片，`center_image_review_sample` 抽取图文样本，`center_image_review_image` 返回单张 MCP image。配置示例及取图限制见 [图片抽查说明](../../docs/admin-image-review.md)。
+
+用 `center_nl_language_statistics` 查询仓库的语言策略、实际中英文图片数、目标比例、在途配额和历史统计覆盖率，可传 `repo`。逐图策略下，`next_zh_ratio` 是后续分片的预计中文图片比例。`coverage.complete=false` 表示历史统计尚未齐全，此时按目标比例分配。整包策略下，`next_zh_ratio` 是中文分片抽取概率。
+
+管理员可以在「概览 → NL 中英文配比」设置仓库策略，也可以调用 `center_repository_settings`。以下配置将 30% 设为中文整包抽取概率。
+
+```json
+{"repo":"MatchaCuratio/Anime-2024Dru768-8M","action":"language","policy":{"enabled":true,"strategy":"package","target_zh_ratio":0.3,"english_model":"torii-gate-0.5"}}
+```
+
+`policy` 支持局部更新。`strategy` 可选 `image` 逐图抽取或 `package` 整包抽取。`target_zh_ratio` 为 0～1，默认 0.3，英文为余数。逐图模式结合累计结果与在途配额调整，英文计划至少 20%。整包模式按分片抽取，同一源分片续领沿用首次分配的语言。关闭策略时传 `{"enabled":false}`，其余设置保留。
+
+`english_model` 可选 `torii-gate-0.5`、`qwen3vl-8b` 或 `qwen3vl-8b-abliterated`。逐图模式可传空字符串沿用客户端模型。整包模式默认使用 ToriiGate-0.5 生成英文。整包或指定英文模型需要联网托管客户端上报 `nl_language_plan_v2=true`，可用 `center_client_versions` 查看。此时中文固定用 Qwen3-VL 8B，缺少所需量化模型时暂停，模型就绪后继续。
+
+语言策略应用于后续新租约。当前在线租约及预锁保留已有计划，离线工单沿用其原有流程。管理员读取接口为 `GET /admin/v1/nl-language?repo=...`。设置复用 `/admin/v1/scheduling` 的 `action=repository_settings, operation=language, policy=...`。
+
+已回传分片的正文抽查使用 `center_nl_review`，先从 `center_packages` 取得完整仓库与分片 ID：
+
+```json
+{"repo":"MatchaCuratio/Anime-2024Dru768-8M","package":"shard-000155.tar","sample_size":10,"seed":0}
+```
+
+统计口径是**图片条数**，`target` 读取管理员的仓库目标（未设置时中文 30%、英文 70%）。全量扫描当前分片版本的中心归并正文，相同图片重复回传只计一次，回传文件归档后仍可查数据库快照。`nl_outcomes` 单列成功、排除、失败、缺项和待决正文冲突；`counts`/`ratios` 将成功 NL 分成中文、英文、混合、其他、未知，比例分母为无待决正文冲突的成功 NL。`zh_en_only` 另列仅中英文的比例及其分母，不能将它当作全体图片比例。抽查不改变验收，也不重跑图片；仅当仓库启用自动调节时，后续新任务的语言配额会受累计比例影响。
+
+正文语言为启发式识别：剔除完整画师注入前缀后按字母字符判断，汉字或拉丁字母占比至少 80% 才归入对应项，不足 10 个字母字符为未知；拉丁文字不保证是英语，纯汉字日文也可能被归为中文。`declared_counts` 是生成时声明的语言，`declaration_mismatches` 是明确的中英声明与正文识别相反的数量；应结合真实正文复核，不能把声明直接当作正确语言。
+
+正文样本在符合条件的成功图片中均匀无放回抽取，包含图片 ID、识别和声明语言、正文。`seed` 相同可复现同一快照的抽样，换 seed 可换一批；`sample_size` 为 0～30，0 只统计。`language` 可指定 `zh`、`en`、`mixed`、`other`、`unknown` 筛选样本，不改变全量统计。每条最多展示 6000 字符，超长显示 `truncated` 和原始字符数；MCP 沿用现有密钥字样脱敏。无当前正文快照时返回 `no_current_snapshot`，不能推断为零张或未上传。可审查不等于已核源或已完成：另看 `source_verification_state` 和 `nl_complete`。管理员只读 API 为 `GET /admin/v1/nl-review`，参数相同。
+
+管理员可用 `center_workspace_join` 把已登记成员加入指定工作区。先查询 `center_workspaces` 或 `center_scheduling`，再传入工作区 ID 和用户名，例如 `{"ws_id":"Dru768","user_id":"成员用户名"}`。成员需要先在打标器连接一次中心完成登记。
+
+若只设置某台设备的归属，传入 `{"ws_id":"Dru768","device_id":"设备ID"}`。`user_id` 和 `device_id` 必须且只能提供一项。设备级归属优先于账号归属，设置账号时可从查询结果检查其设备覆盖。切换归属沿用网页规则，后续领片使用新范围，不符合新范围的预锁和预派会重新核对。重复加入同一工作区可安全重试。
+
+画师冲突时，用 `center_devices(device_id)` 读取当前设备 `state.artist_review.image_ids`。用 `center_artist_review(device_id, session_id, request_id, lease_id, policy)` 处理当前分片。`ignore` 保留争议原文并记录，`force` 按画师表备份、重写并补报。重试沿用同一个 request_id。
 
 只支持 stdio 的 AI 客户端可使用 `bridge.py`，Python 3.10+，无需额外安装依赖：
 
@@ -62,8 +98,25 @@
 
 模型、量化要求不匹配时等待用户调整。并发及 TAG 批大小是吞吐建议：未授权远程调整时沿用本机值并提示，不阻断接单；已授权时通过原有顺序指令调整。超出本机引擎能力时由客户端按实际能力执行，显示配置值和实际值，不因此中断托管轮询。
 
+每个 HF 仓库可以独立设置执行要求，同一工作区内互不影响。先调用 `center_repositories`（可传 `repo`）查看 `execution_settings.config`，再用 `center_repository_settings` 局部修改，例如：
+
+```json
+{
+  "repo": "MatchaCuratio/Anime-2024Dru768-8M",
+  "action": "update",
+  "config": {"nl_model": "torii-gate-0.5", "nl_engine": "native", "nl_precision": "q6", "concurrency": 4}
+}
+```
+
+支持 TAG 模型／精度、NL 模型／引擎／量化／推理方式和并发建议。`update` 只合并传入字段，保留其余设置；模型与精度组合必须有效。`unset: ["concurrency"]` 取消单个字段要求；`action: "clear"` 清除本仓库全部要求，不能同时带 `config` 或 `unset`。未设置字段沿用分项预派或成员本机配置；已设置字段优先于工作区预派模板和分项预派，`config: {}` 不会绕过仓库要求。
+
+新要求用于后续在线领取、预锁升级及新建离线工单。TAG／NL 分别核对模型字段；并发不同仅提示，远程调整仍须本机授权。运行中的分片及已导出的离线工单继续执行，不改写本机模型。新导出的分派清单包含仓库要求；未应用的旧清单若模型要求已变化，需要重新导出。不增删仓库，不修改成员归属。
+
 `center_dispatch_state` 查询在线派单总状态；`center_dispatch_control` 的 `running` 控制启动／暂停。新版本首次上线默认暂停，管理员在网页顶部点击「启动派单」。暂停保留当前包和原预锁记录，阻止新包与预取包下发、预锁升级；已有离线工单可以继续，保存预派也不受影响。启动不取消某台设备的人工暂停。
 
 设备离线时也可下发 `stop`，服务器保存停工意图，重连后执行；停止设备保留其租约，回收租约另行操作。释放前调用 `center_release_preview`，确认返回的租约列表和 `impact`；再用相同 `lease_ids`、`reason` 调用 `center_release`，带上 `confirmation`、实际 `confirmed_count` 和唯一 `request_id`。确认过期或租约变化需要重新预览，重试沿用原 `request_id`。释放保留已回传产物，并暂停原设备接单。
 
 删除离线工单会撤销未完成占用，已回传结果与审计仍保留。成员完全离线时不会立即收到撤销，管理员应先通知他停止，避免继续做已重新分配的图片。
+## 工作区派单方式
+
+`center_workspace_dispatch(ws_id, mode)` 设置工作区分包方式：`auto` 自动分配待处理分项，`preassigned` 仅领取已指定给本用户或设备的分项。沿用模型要求、预派归属和任务范围；保留当前包、已预锁包及设备暂停。`center_dispatch_control` 仍控制全局启停；工作区 `allocation_mode` 控制仓库成员许可，与分包方式不同。

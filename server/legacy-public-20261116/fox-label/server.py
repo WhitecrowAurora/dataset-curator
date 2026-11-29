@@ -499,6 +499,8 @@ class Store:
         self.writes = WriteLog(self.dir)
         # 可重入：状态变更持有写锁期间还会调用 event() 写审计
         self._write_lock = threading.RLock()
+        from reporting.monitor import Monitor
+        self.monitor = Monitor(self)
         # 已存在的库先做建表/迁移，保证任何子命令都能直接跑
         if self.db_path.exists():
             self.init_schema()
@@ -506,12 +508,14 @@ class Store:
             self.artifacts = artifact_core.ArtifactStore(artifact_dir, **(artifact_limits or {}))
             self.delivery = Delivery(self.dir, artifact_dir)
 
-    def conn(self) -> sqlite3.Connection:
+    def conn(self, *, read_only: bool = False) -> sqlite3.Connection:
         wait_ms = int(os.environ.get("FOXLABEL_DB_TIMEOUT_MS", "15000"))
-        c = sqlite3.connect(self.db_path, timeout=wait_ms / 1000, isolation_level=None)
+        path = self.db_path.resolve().as_uri() + "?mode=ro" if read_only else self.db_path
+        c = sqlite3.connect(path, uri=read_only, timeout=wait_ms / 1000, isolation_level=None)
         try:
             c.row_factory = sqlite3.Row
-            c.execute("PRAGMA journal_mode=WAL")
+            if not read_only:
+                c.execute("PRAGMA journal_mode=WAL")
             c.execute(f"PRAGMA busy_timeout={wait_ms}")
         except BaseException:
             c.close()
@@ -1366,20 +1370,23 @@ def summary(store: Store, repo: str | None = None) -> dict:
     口径与 v3.missing_parts 一致。老库迁移上来的包 status='completed' 时
     分项为空也算齐，所以改造前已完成的 135 片不会被误报成"全缺 tag"。
     """
-    c = store.conn()
-    where, args = ("WHERE repo=?", (repo,)) if repo else ("", ())
-    cnt = v3.part_count_expr("p")
-    row = c.execute(
-        "SELECT COUNT(*) AS n, COALESCE(SUM(size),0) AS s,"
-        " COALESCE(SUM(status='available'),0) AS a,"
-        " COALESCE(SUM(status='claimed'),0) AS cl,"
-        " COALESCE(SUM(status='completed'),0) AS co,"
-        " COALESCE(SUM(downloaded_at IS NOT NULL),0) AS d,"
-        f" COALESCE(SUM({cnt['missing_tag']}),0) AS mt,"
-        f" COALESCE(SUM({cnt['missing_nl']}),0) AS mn,"
-        " COUNT(DISTINCT repo) AS r FROM packages p " + where, args).fetchone()
-    progress = package_progress.counts(c, repo)
-    c.close()
+    c = store.conn(read_only=True)
+    try:
+        c.execute("BEGIN")
+        where, args = ("WHERE repo=?", (repo,)) if repo else ("", ())
+        cnt = v3.part_count_expr("p")
+        row = c.execute(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(size),0) AS s,"
+            " COALESCE(SUM(status='available'),0) AS a,"
+            " COALESCE(SUM(status='claimed'),0) AS cl,"
+            " COALESCE(SUM(status='completed'),0) AS co,"
+            " COALESCE(SUM(downloaded_at IS NOT NULL),0) AS d,"
+            f" COALESCE(SUM({cnt['missing_tag']}),0) AS mt,"
+            f" COALESCE(SUM({cnt['missing_nl']}),0) AS mn,"
+            " COUNT(DISTINCT repo) AS r FROM packages p " + where, args).fetchone()
+        progress = package_progress.counts(c, repo)
+    finally:
+        c.close()
     return {**progress, "repos": 1 if repo else (row["r"] or 0), "total": row["n"],
             "available": row["a"], "claimed": row["cl"], "completed": row["co"],
             "downloaded": row["d"], "bytes_total": row["s"],
@@ -3321,6 +3328,10 @@ def admin_meta(store: Store) -> dict:
 def admin_repos(store: Store) -> dict:
     c = store.conn()
     rows = []
+    from scheduling.repository_settings import monitor_modes, view as repository_settings
+    from nl_language.store import policy as language_policy
+    settings = repository_settings(c)
+    monitor = monitor_modes(c)
     for r in c.execute("SELECT repo, repo_type, enabled FROM repos ORDER BY repo"):
         repo = r["repo"]
         total = c.execute("SELECT COUNT(*) n FROM packages WHERE repo=?", (repo,)).fetchone()["n"]
@@ -3330,7 +3341,10 @@ def admin_repos(store: Store) -> dict:
                            (repo,)).fetchone()["n"]
         rows.append({"repo": repo, "repo_type": r["repo_type"],
                      "enabled": bool(r["enabled"]), "packages": total,
-                     "claimed": claimed, "open_leases": leases})
+                     "claimed": claimed, "open_leases": leases,
+                     "execution_settings": settings.get(repo, {"config": {}}),
+                     "monitor_mode": monitor.get(repo, "both"),
+                     "language_policy": language_policy(c, repo)})
     c.close()
     return {"ok": True, "repos": rows, "generated_at": now_iso()}
 
@@ -3816,13 +3830,45 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def _admin_get(self, path: str, raw: str) -> None:
         artifact_read = path == "/admin/v1/artifacts" or path.startswith("/admin/v1/artifacts/")
-        ctx, code, err = self._admin_identity(record_seen=not artifact_read)
+        ctx, code, err = self._admin_identity(
+            record_seen=not artifact_read and path not in ("/admin/v1/monitor", "/admin/v1/package-summary"))
         if ctx is None:
             return self._json(code, err or {})
         if not self._admin_rate(ADMIN_READ_LIMIT, ctx):
             return
         sub = path[len("/admin/v1"):].strip("/")
         try:
+            if sub == 'client-versions':
+                from reporting.client_versions import view
+                return self._json(200, view(self.store, self._q(raw, 'user_id'), self._q(raw, 'build_status')))
+            if sub == 'nl-language':
+                from nl_language.statistics import summary as language_summary
+                c = self.store.conn(read_only=True)
+                try:
+                    c.execute('BEGIN')
+                    repo = self._q(raw, 'repo') or None
+                    if repo is not None and not c.execute('SELECT 1 FROM repos WHERE repo=?', (repo,)).fetchone():
+                        raise ValueError('仓库未登记')
+                    result = language_summary(c, repo)
+                    return self._json(200, dict(ok=True, repos=[result] if repo else result['repos']))
+                finally:
+                    c.close()
+            if sub == 'image-review':
+                from image_review.routes import read as image_review_read
+                from urllib.parse import parse_qs, urlsplit
+                args = {k: v[0] for k, v in parse_qs(urlsplit(raw).query).items()}
+                return self._json(200, image_review_read(self.store, args))
+            if sub == 'nl-review':
+                from reporting.nl_review import view as nl_review
+                return self._json(200, nl_review(self.store, self._q(raw, 'repo'), self._q(raw, 'package'),
+                                                self._q(raw, 'sample_size'), self._q(raw, 'seed'), self._q(raw, 'language')))
+            if sub == 'image-statistics':
+                from reporting.images import view as image_statistics
+                return self._json(200, image_statistics(self.store))
+            if sub == 'package-summary':
+                return self._json(200, {'summary': summary(self.store)})
+            if sub == 'monitor':
+                return self._json(200, self.store.monitor.view())
             if sub == 'result-exports' or sub.startswith('result-exports/'):
                 from result_exports.routes import read as read_result_exports
                 return read_result_exports(self,raw)
@@ -4065,7 +4111,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                    "writes/export", "notifications", "overdue", "managed/devices") or sub.startswith("writes/"):
             return self._json(405, {"ok": False, "error": "请使用 GET",
                                     "code": "method_not_allowed"}, {"Allow": "GET"})
-        if sub not in ("preview", "execute", "delivery/settings", "delivery/repos", "managed/commands", "history/check", "workspace-dispatch", "offline-export", "offline-cancel", "offline-delete", "offline-import", "offline-import-upload", "scheduling", "source-catalog"):
+        if sub not in ("preview", "execute", "delivery/settings", "delivery/repos", "delivery/archive", "managed/commands", "history/check", "workspace-dispatch", "offline-export", "offline-cancel", "offline-delete", "offline-import", "offline-import-upload", "scheduling", "source-catalog", "image-review"):
             return self._json(404, {"ok": False, "error": f"未知路径 {path}",
                                     "code": "not_found"})
         if not write_enabled():
@@ -4092,6 +4138,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             if sub == 'offline-import':
                 from offline_imports.routes import action
                 return action(self, v3, body, ctx)
+            if sub == 'image-review':
+                from image_review.routes import write as image_review_write
+                return self._json(200, image_review_write(self.store, body, ctx['actor']))
             if sub == 'source-catalog':
                 return self._json(200, source_routes.write(self.store, v3, body, ctx['actor']))
             if sub == 'scheduling':
@@ -4120,6 +4169,11 @@ class ApiHandler(BaseHTTPRequestHandler):
                     return self._json(400, {"error": str(e)})
                 except Exception:
                     return self._json(400, {"error": "HF 仓库不可访问，请检查 token 和仓库权限"})
+            if sub == 'delivery/archive':
+                if self.store.delivery is None:
+                    return self._json(503, {'error': '未启用调度产物接收'})
+                from delivery.archive import operate
+                return self._json(200, operate(self.store, body, ctx['actor']))
             if sub == "delivery/repos":
                 if self.store.delivery is None:
                     return self._json(503, {"error": "未启用调度产物接收"})
@@ -4345,19 +4399,30 @@ class ApiHandler(BaseHTTPRequestHandler):
             except (ValueError, v3.LeaseError) as exc: return self._json(409, {'ok':False,'error':str(exc)})
             except (sqlite3.Error, OSError): return self._json(503, {'ok':False,'error':'分派存储暂时不可用，请重试'})
         p = v3.params()
+        # WAL 只读快照不等待验收/归并持有的写锁；旧客户端改名仍回到写路径。
+        if action in ("status", "pool", "leaderboard"):
+            response = self._v1_post_result(action, body, p, read_only=True)
+            if response is not None:
+                return self._json(*response)
         # 派工是"读空闲包→插入租约"的复合操作，必须整体串行：
         # 否则并发握手会各自读到同一个空闲包（TOCTOU），把一片派给多人。
         with self.store._write_lock:
-            response = self._v1_post_locked(action, body, p)
+            response = self._v1_post_result(action, body, p)
         self._json(*response)
 
-    def _v1_post_locked(self, action: str, body: dict, p: dict) -> tuple[int, dict]:
-        c = self.store.conn()
+    def _v1_post_result(self, action: str, body: dict, p: dict,
+                        *, read_only: bool = False) -> tuple[int, dict] | None:
+        c = self.store.conn(read_only=read_only)
         common = {"on_open": self._v3_open, "on_event": self._v3_event}
         try:
+            if read_only:
+                c.execute("BEGIN")
             if action == "workspace":
                 result_device = assignments.identity(c,v3,body)
                 res = assignments.packages(c,v3,device=result_device,offset=body.get("offset",0))
+            elif action == "leaderboard":
+                from reporting.leaderboard import view
+                res = view(c, v3, body)
             elif action == "queue":
                 res = assignments.queue_mode(c,v3,body)
             elif action == "offline-status":
@@ -4365,7 +4430,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             elif action == "release":
                 res = v3.release_lease(c, body, on_event=self._v3_event)
             elif action == "status":
-                res = v3.status(c, body)          # 只读，不派工
+                res = v3.status(c, body, read_only=read_only)
             elif action == "reserve":
                 # 客户端按派工 JSON 批量保留：只写 package_targets，真正的
                 # active/prelock 租约仍由 worker 自己领取。
@@ -4404,14 +4469,16 @@ class ApiHandler(BaseHTTPRequestHandler):
                             if not delivery_lease or delivery_lease['device_id'] != delivery_device['device_id']:
                                 raise v3.LeaseError('回传租约不属于这台设备')
                             if delivery_lease['status'] == 'open':
-                                accept(self.store, v3, c, delivery_lease, delivery_device)
+                                artist = c.execute('SELECT status FROM lease_artist_reviews WHERE lease_id=?',
+                                                   (delivery_lease['lease_id'],)).fetchone()
+                                policy = artist['status'] if artist and artist['status'] in ('force', 'ignore') else 'pause'
+                                accept(self.store, v3, c, delivery_lease, delivery_device, artist_policy=policy)
                 res = v3.finish(c, p, body, ok=(action == "done"), **common)
             elif action == "pool":
                 # 池子余量（SPEC-parts §7）：**只读、不需要身份**——它不含任何包名，
                 # 谁都能看到"还剩几片、缺 tag 多少、缺 nl 多少"。做成独立动作是
                 # 为了让客户端在池子空转（没有租约、不发 ping）时也能刷新顶部计数。
-                # 复用同一个连接：它本来就已按 _Tx 打开，另开的连接在 WAL 下
-                # 看不到未提交数据，数字会慢一拍。
+                # 复用本次快照连接，所有计数来自同一次已提交状态。
                 res = v3.pool(c)
             else:
                 c.close()
@@ -4419,6 +4486,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             c.close()
             self._note(f"/api/v1/{action}", 200, str(body.get("device_id") or ""))
             return 200, res
+        except v3.DeviceRebindRequired:
+            c.close()
+            return None
         except ValueError as e:
             c.close()
             return 400, {"ok":False,"error":str(e),
@@ -4538,8 +4608,13 @@ class FoxServer(ThreadingHTTPServer):
         self._maintenance = start(store, v3)
         from source_catalog.manager import Manager
         store.source_catalog = Manager(store, v3, read_hf_token_for)
+        self._monitor_stop, self._monitor_worker = store.monitor.start()
 
     def server_close(self) -> None:
+        from image_review.manifest import close as close_image_review
+        close_image_review(self.store)
+        self._monitor_stop.set()
+        self._monitor_worker.join(timeout=2)
         self._maintenance.set()
         self.store.source_catalog.close()
         self.bus.stop()          # 广播线程必须随服务一起退出
@@ -4832,7 +4907,9 @@ def cmd_serve(args) -> int:
               f"  未认领 {s['available']} / 已认领 {s['claimed']} / 已完成 {s['completed']}")
     print("Ctrl-C 停止")
     try:
-        srv.serve_forever()
+        from contextlib import nullcontext
+        with store.delivery.cache.running() if store.delivery else nullcontext():
+            srv.serve_forever()
     except KeyboardInterrupt:
         print("\n已停止")
     finally:

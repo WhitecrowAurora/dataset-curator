@@ -655,12 +655,11 @@ export function Models() {
   )
 
   return (
-    <div className="mx-auto lx-page-enter flex max-w-5xl flex-col gap-3.5">
+    <div className="mx-auto lx-page-enter flex max-w-6xl flex-col gap-3.5">
       <PageHeader
         icon={<Boxes size={17} />}
         eyebrow="可选清单"
         title="模型管理"
-        description="决定新建任务能选到哪些模型"
         badges={
           catalog && (
             <StatusChip tone={catalog.overlay_exists ? 'accent' : 'neutral'}>
@@ -703,7 +702,6 @@ export function Models() {
 
       <SectionPanel
         title="NL 模型"
-        description="出自然语言的权重"
         trailing={
           <button
             type="button"
@@ -746,7 +744,7 @@ export function Models() {
                       里，下完权重就消失，用户以为压不了。 */}
                   <QuantizeMenu
                     disabled={!m.exists || !!m.partial}
-                    hint="先下载原始权重，才能量化"
+                    hint="需先下载原始权重"
                     onPick={(pick: QuantPick) => {
                       if (pick.route === 'gguf') setConvertFor({ key: m.key, target: pick.target })
                       else setQuantFor({ key: m.key, method: pick.method })
@@ -930,7 +928,6 @@ export function Models() {
 
       <SectionPanel
         title="Tag 模型"
-        description="下载目录可填进新建任务的「权重目录」"
         trailing={
           <button
             type="button"
@@ -1043,7 +1040,6 @@ export function Models() {
 
       <SectionPanel
         title="下载网络"
-        description="代理与连接数只作用于本页的权重下载"
         trailing={
           <span className="text-[11px] text-lx-dim">
             {proxy ? <span className="text-lx-accent">{proxy}</span> : '未设置'}

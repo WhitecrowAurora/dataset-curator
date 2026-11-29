@@ -55,19 +55,24 @@ def _child(shards, out):
     metrics = {"source": str(shard.resolve()), "download_s": round(time.monotonic() - start, 2), **worker._dl_stats(task)}
     if state.stop.is_set():
         return 1
-    env = {**os.environ, "FOXLABEL_PARTS": ",".join(task["missing_parts"]), "FOXLABEL_PACKAGE": task['package']}
+    env = {**os.environ, "FOXLABEL_PACKAGE": task["package"]}
     from ...center_runtime.artist import prepare as prepare_artist
     prepare_artist({}, task, out)
     from ...center_runtime.annotation import environment as annotation_environment
     env.update(annotation_environment(task))
     start = time.monotonic()
-    proc = subprocess.Popen([sys.executable, "-m", "tagger.cli", "client", "--shard", str(shard),
-                             "--out-dir", str(out), "--artifact-format", "jsonl",
-                             "--progress-file", str(out / ".fox-progress")], env=env)
-    rc = proc.wait()
-    if rc:
-        return rc
     progress = out / ".fox-progress"
+    for part in ("tag", "nl"):
+        if part not in task["missing_parts"]:
+            continue
+        if state.stop.is_set():
+            return 1
+        proc = subprocess.Popen([sys.executable, "-m", "tagger.cli", "client", "--shard", str(shard),
+                                 "--out-dir", str(out), "--artifact-format", "jsonl",
+                                 "--progress-file", str(progress)], env={**env, "FOXLABEL_PARTS": part})
+        rc = proc.wait()
+        if rc:
+            return rc
     final = json.loads(progress.read_text(encoding="utf-8")) if progress.is_file() else {}
     metrics.update(task_s=round(time.monotonic() - start, 2), images=final.get("total", 0))
     write_bytes(out / ".offline-metrics.json", json.dumps(metrics).encode())

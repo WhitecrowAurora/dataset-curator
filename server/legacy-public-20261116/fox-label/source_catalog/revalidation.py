@@ -38,7 +38,9 @@ def refresh(c, dispatch, repo, package, report=None):
         artifact = c.execute("SELECT * FROM package_artifacts WHERE repo=? AND pkg=? AND source_sha256=?", (repo, name, sha)).fetchone()
         if not artifact:
             return
-        report = merge(c, repo, name, sha, json.loads(artifact["expected_json"]), json.loads(artifact["rows_json"]))
+        old_review = json.loads(artifact["report_json"]).get('artist_reinject') or {}
+        report = merge(c, repo, name, sha, json.loads(artifact["expected_json"]), json.loads(artifact["rows_json"]),
+                       artist_policy='ignore' if old_review.get('policy') == 'ignore' else 'pause')
     if report.get("source_verification", {}).get("state") != "ready":
         return
     from scheduling.pending_results import finalize
@@ -61,8 +63,8 @@ def refresh(c, dispatch, repo, package, report=None):
         full = set(json.loads(submission["parts_json"])).issubset(complete)
         c.execute("UPDATE source_submissions SET state=?,updated_at=? WHERE lease_id=?",
                   ("verified" if full else "incomplete", time.time(), submission["lease_id"]))
-        c.execute("UPDATE leases SET status=?,closed_reason=? WHERE lease_id=? AND status='submitted'",
-                  ("done" if full else "failed", "source_verified" if full else "source_incomplete", submission["lease_id"]))
+        c.execute("UPDATE leases SET status=?,closed_reason=?,last_progress_at=? WHERE lease_id=? AND status='submitted'",
+                  ("done" if full else "failed", "source_verified" if full else "source_incomplete", time.time(), submission["lease_id"]))
         lease = c.execute('SELECT kind FROM leases WHERE lease_id=?', (submission['lease_id'],)).fetchone()
         if lease and lease['kind'] == 'offline':
             from assignments.offline import refresh as refresh_offline
@@ -76,6 +78,9 @@ def refresh(c, dispatch, repo, package, report=None):
             c.execute(f"UPDATE packages SET {part}_status='done',{part}_by=? WHERE repo=? AND id=?", (check["device_id"], repo, name))
             registered.append(part)
         saved = {**report, "registered_parts": registered}
+        fingerprint = json.loads(check['report']).get('local_fingerprint')
+        if fingerprint:
+            saved['local_fingerprint'] = fingerprint
         c.execute("UPDATE history_checks SET status=?,report=?,updated_at=? WHERE check_id=?",
                   ("registered" if len(report['complete_parts']) == 2 else "incomplete", json.dumps(saved, ensure_ascii=False), time.time(), check["check_id"]))
     from scheduling.leases import refresh as refresh_package

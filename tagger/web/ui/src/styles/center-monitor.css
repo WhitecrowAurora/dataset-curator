@@ -35,7 +35,6 @@
 .center-monitor-grid { display: grid; grid-template-columns: 0.95fr 1.3fr 1.15fr; }
 .center-monitor-cell { min-width: 0; padding: 22px; }
 .center-monitor-cell + .center-monitor-cell { border-left: 1px solid var(--lx-rule); }
-.center-monitor-speed { background: linear-gradient(135deg, var(--lx-accent-subtle), transparent 80%); }
 .center-monitor-label { gap: 8px; font-size: 11px; color: var(--lx-text-muted); }
 .center-monitor-label > span { margin-left: auto; font-size: 10px; color: var(--lx-warning-text); }
 .center-monitor-reading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; margin-top: 19px; }

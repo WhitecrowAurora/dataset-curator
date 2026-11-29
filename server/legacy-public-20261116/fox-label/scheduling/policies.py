@@ -4,8 +4,12 @@ import time
 
 
 def ensure_schema(c, dispatch):
+    from .repository_settings import ensure_schema as ensure_repositories
+    ensure_repositories(c)
     from .allocation import ensure_schema as ensure_allocation
     ensure_allocation(c, dispatch)
+    from .workspace_dispatch import ensure_schema as ensure_dispatch
+    ensure_dispatch(c, dispatch)
     dispatch._add_columns(c, 'workspaces', (("auto_assign_at", "TEXT"),
                                            ("preassignment_template", "TEXT NOT NULL DEFAULT '{}'"),
                                            ("preassignment_last", "TEXT NOT NULL DEFAULT '{}'")))
@@ -81,6 +85,9 @@ def update(c, dispatch, body, actor):
         if action == 'automation':
             from .control import update as automation_update
             changes = automation_update(c, body, actor)
+        elif action == 'workspace_dispatch':
+            from .workspace_dispatch import update as workspace_update
+            changes = workspace_update(c, dispatch, body, actor)
         elif action == 'allocation':
             from .allocation import update as allocate
             changes = allocate(c, dispatch, body)

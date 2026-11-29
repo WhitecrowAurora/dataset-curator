@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Loader2, Play, RefreshCw } from 'lucide-react'
 import { api, type VllmState } from '../../lib/api'
-import type { SetupDraft } from '../../lib/setup'
+import { setupServiceName, type SetupDraft } from '../../lib/setup'
 import { failureAdvice } from '../../lib/guidance'
 import { ErrorBox } from '../ui/controls'
 
@@ -32,7 +32,7 @@ export function ServiceConnection({ draft: d }: { draft: SetupDraft }) {
         else setError(result.error || '服务没有响应')
       } else {
         setState(await api.vllmStart(Number(new URL(d.url).port || 8000), 900, {
-          engine: d.engine, model: d.model, precision: d.precision, served_name: d.servedName,
+          engine: d.engine, model: d.model, precision: d.precision, served_name: setupServiceName(d),
           device: d.nlDevice,
         }))
       }

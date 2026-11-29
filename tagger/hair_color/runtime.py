@@ -7,6 +7,7 @@ import subprocess
 from contextlib import nullcontext
 from pathlib import Path
 
+from ..inference.torii_runtime import CONTEXT_PER_SLOT, slot_count
 from ..llama_runtime import find_binary, server_env
 from ..model_loader import wait_ready
 from ..runtime.model_cache import MODELS, WeightFiles
@@ -65,8 +66,7 @@ class ReviewRuntime:
             raise ValueError(f"{kind} 需要明确的 GGUF 权重和 mmproj；目录有多个版本时请直接选择 GGUF 文件：{directory}")
         model = getattr(settings, kind + "_model")
         native = kind == "torii" and settings.torii_engine == "native"
-        from ..inference.qwen35.runtime import MAX_BATCH_SIZE
-        slots = min(MAX_BATCH_SIZE, max(1, int(slots))) if native else 1
+        slots = slot_count(settings.torii_engine, slots) if kind == "torii" else 1
         identity = (kind, model, native, slots, device, port, tuple((str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns)
                                       for p in weights + projectors))
         if self.identity == identity and self.process and self.process.poll() is None:
@@ -103,9 +103,11 @@ class ReviewRuntime:
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1", 0))
                 port = sock.getsockname()[1]
+        # llama.cpp 的 -c 是总 KV 容量，增加槽位时仍保留每请求的上下文预算。
+        context = CONTEXT_PER_SLOT if kind == "torii" else 4096
         command = [str(binary), "-m", str(weights[0]), "--mmproj", str(projectors[0]),
                    "--host", "127.0.0.1", "--port", str(port), "--alias", model,
-                   "-ngl", "0" if worker_device == "cpu" else "99", "-np", "1", "-c", "8192" if kind == "torii" else "4096",
+                   "-ngl", "0" if worker_device == "cpu" else "99", "-np", str(slots), "-c", str(context * slots),
                    "--image-min-tokens", "1024", "--image-max-tokens", "4096"]
         if worker_device == "cpu":
             command.append("--no-mmproj-offload")

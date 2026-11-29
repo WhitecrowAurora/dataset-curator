@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import importlib.metadata as md
+import importlib.util
 import os
 import re
 import shutil
@@ -47,6 +48,8 @@ EXTRA_NOTES = {
 
 # 日志缓冲上限。pip 装 torch 的日志能刷几千行，全留着只是浪费内存。
 MAX_LOG = 400
+ACCEL_EXTRAS = ("native-triton", "torii-accel")
+ACCEL_ACTIONS = tuple(f"install-{extra}" for extra in ACCEL_EXTRAS)
 
 # 单个包"导入自检"的超时。torch 冷启动几秒，vllm 可能三十秒往上；
 # 超过一分钟基本可以认定是卡住了（缺 DLL、初始化死锁），再等没有意义。
@@ -627,6 +630,8 @@ _EXTRA_GROUPS: list[tuple[str, str, str]] = [
      "无需 llama-cpp-python。选择 native 时另装专用推理组；以下包与基础/打标环境共用。"),
     ("native-nl", "lulynx 专用推理（实验）",
      "Qwen3-VL / Torii Qwen3.5 专用运行时；支持 CPU 和 CUDA，复用现有打标服务。"),
+    ("native-triton", "Qwen3-VL native CUDA 加速（可选）",
+     "在 Ampere 或更新的 NVIDIA GPU 上使用 Triton 加速。"),
     ("torii-accel", "Torii native CUDA 加速（可选）",
      "先安装专用推理组及 PyTorch ≥2.7；FLA 用于 Ampere 或更新 GPU，"
      "显存不足时自动保留 GGUF 量化矩阵。首图可能编译内核；默认 llama.cpp 无需这组。"),
@@ -777,6 +782,10 @@ def describe(item: Item) -> dict[str, Any]:
     }
 
 
+def _uses_python_dev(extra: str) -> bool:
+    return extra in ACCEL_EXTRAS or (extra == "native-nl" and importlib.util.find_spec("triton") is not None)
+
+
 class DepManager:
     """进程级单例。同一时刻只允许一个 pip 动作。
 
@@ -836,6 +845,8 @@ class DepManager:
             })
         extra_rows: list[dict[str, Any]] = []
         extras = load_extras()
+        from ..runtime.python_dev import missing as missing_python_dev
+        needs_python_dev = bool(missing_python_dev())
         for key, title, hint in _EXTRA_GROUPS:
             members = extras.get(key) or []
             if not members:
@@ -853,6 +864,7 @@ class DepManager:
                 "key": key,
                 "kind": "extra",
                 "extra": key,
+                "needs_python_dev": needs_python_dev and _uses_python_dev(key),
                 "title": title,
                 "hint": hint,
                 "items": rows_of,
@@ -1061,10 +1073,19 @@ class DepManager:
             raise ValueError(f"没有这个附加依赖：{extra}")
         # 平台装不了的先摘掉：vLLM 的轮子只有 Linux，Windows 上装出来是个
         # import 就炸的壳，还会把钉死的 torch 换掉。要跑请去 WSL2 那边单独装。
-        todo = [it for it in items
-                if it.supported and describe(it)["status"] == "missing"]
+        supported = [it for it in items if it.supported]
+        if not supported:
+            only = " / ".join(sorted({p for it in items for p in it.platforms}))
+            raise ValueError(f"{extra} 只支持 {only}，当前系统为 {sys.platform}")
+        rows = [(it, describe(it)) for it in supported]
+        if extra in ACCEL_EXTRAS:
+            incompatible = [r["spec"] for it, r in rows
+                            if r["status"] == "mismatch" or (it.torch_index and r["status"] != "ok")]
+            if incompatible:
+                raise ValueError("加速依赖版本要求：" + "、".join(incompatible))
+        todo = [it for it, row in rows if row["status"] == "missing"]
         repaired = False
-        if extra in ('native-nl', 'torii-accel'):
+        if _uses_python_dev(extra):
             from ..runtime.python_dev import ensure as ensure_python_dev
             installed = ensure_python_dev()
             if installed:
@@ -1072,12 +1093,6 @@ class DepManager:
                     self._pending_note = f'已补齐便携 Python 开发文件（{len(installed)} 个文件）'
                 repaired = True
         if not todo:
-            bad = [it for it in items if not it.supported]
-            if bad:
-                only = " / ".join(sorted({p for it in bad for p in it.platforms}))
-                names = " / ".join(it.name for it in bad)
-                raise ValueError(
-                    f"{names} 只支持 {only}，当前系统（{sys.platform}）装了也跑不起来")
             if repaired:
                 return self._start_many(f'install-{extra}', [])
             raise ValueError(f"{extra} 声明的依赖都装着了，不用装")
@@ -1243,6 +1258,12 @@ class DepManager:
                 return code == 0, "" if code == 0 else f"退出码 {code}"
             self._emit(f"—— {item.name} 卸载完成，开始重装 ——")
         args = ["install", "--no-warn-script-location", item.spec]
+        if action in ACCEL_ACTIONS:
+            # Keep the installed PyTorch wheels, including their CUDA build suffix.
+            for package in ("torch", "torchvision"):
+                version = installed_version(package)
+                if version:
+                    args.append(f"{package}=={version}")
         if item.torch_index:
             # 用户选了档位就按他选的装（只推荐、不强制）；没选才走本机推荐。
             index = torch_index_for(item.torch_variant)

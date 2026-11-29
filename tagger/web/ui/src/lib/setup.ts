@@ -1,6 +1,6 @@
 import { api, type CenterConfig, type CenterOptions, type ModelCatalog, type SetupState } from './api'
 import { httpUrlError, localServiceUrlError } from './guidance'
-import { enginePrecisions } from './nlEngines'
+import { TORII_MODEL, enginePrecisions } from './nlEngines'
 
 export const SETUP_STEPS = ['下载与授权', '后端与输出', '模型与权重准备', '使用方式'] as const
 export const PRECISION_LABELS: Record<string, string> = {
@@ -16,6 +16,7 @@ export type SetupDraft = {
   tagPrecision: string
   tagDevice: string
   nlDevice: string
+  installAcceleration: boolean
   url: string
   servedName: string
   input: string
@@ -25,9 +26,7 @@ export type SetupDraft = {
   artifactFormat: string
   server: string
   userId: string
-  hosting: 'active' | 'passive'
   autoUpload: boolean
-  wait: boolean
   resume: boolean
   usage: SetupState['usage']
   packFormat: SetupState['pack_format']
@@ -49,7 +48,20 @@ export function localServiceSettings(url: string, servedName: string) {
   }
 }
 
+export function setupServiceName(d: Pick<SetupDraft, 'engine' | 'model' | 'servedName'>) {
+  if (d.engine === 'existing') return d.servedName
+  if (d.model === TORII_MODEL) return TORII_MODEL
+  return d.servedName === TORII_MODEL ? 'tagger' : d.servedName
+}
+
 const text = (value: unknown, fallback: string) => typeof value === 'string' ? value : fallback
+
+export function setupAcceleration(d: SetupDraft, options: CenterOptions) {
+  if (d.mode === 'tag' || d.engine !== 'native') return null
+  const gpu = d.nlDevice === 'auto' ? options.devices[0] : options.devices.find((v) => v.value === d.nlDevice)
+  if ((gpu?.compute_cap?.[0] ?? 0) < 8) return null
+  return d.model === TORII_MODEL ? 'torii-accel' : 'native-triton'
+}
 
 export async function loadSetup(): Promise<SetupData> {
   const [state, saved, catalog, options, center, token] = await Promise.all([
@@ -77,12 +89,13 @@ export async function loadSetup(): Promise<SetupData> {
       tagPrecision: state.completed ? useCenter ? c.tag_precision : text(f.precision, 'bf16') : 'bf16',
       tagDevice: state.completed ? useCenter ? c.tag_device : text(f.device, 'auto') : 'auto',
       nlDevice: state.completed ? useCenter ? c.nl_device : text(f.vllmDevice, 'auto') : 'auto',
+      installAcceleration: true,
       ...(validEngine === 'existing' ? service : localServiceSettings(service.url, service.servedName)),
       input: text(f.inputDir, ''), output: useCenter ? c.out_dir : text(f.outDir, ''),
       endpoint: catalog.endpoint, proxy: catalog.proxy,
       artifactFormat: text(f.artifactFormat, 'jsonl'),
-      server: c.server, userId: c.user_id, hosting: c.hosting_mode,
-      autoUpload: c.auto_upload, wait: c.wait, resume: c.resume_on_startup,
+      server: c.server, userId: c.user_id,
+      autoUpload: c.auto_upload, resume: c.resume_on_startup,
       usage: state.completed ? state.usage : 'center', packFormat: state.pack_format,
     },
   }
@@ -93,6 +106,10 @@ export function setupFieldErrors(d: SetupDraft, step: number): Partial<Record<ke
   if (step === 2) {
     if (d.mode !== 'tag' && d.engine !== 'existing' && !d.model) errors.model = '请选择一个自然语言模型。'
     if (d.mode !== 'nl' && (!d.backend || (d.mode === 'tag' && d.backend === 'none'))) errors.backend = '请选择 TAG 分类模型。'
+    if (d.mode !== 'tag' && d.engine !== 'existing' && d.model === TORII_MODEL) {
+      if (d.engine === 'vllm' || d.precision !== 'q6') errors.model = 'ToriiGate 使用 llama.cpp 或 lulynx 的 Q6_K 权重。'
+      if (d.mode === 'both' && d.backend === 'none') errors.backend = 'ToriiGate 的 TAG + NL 模式需要一个 TAG 分类模型。'
+    }
   }
   if (step === 1 && d.engine === 'existing' && d.mode !== 'tag') {
     errors.url = httpUrlError(d.url, '已有服务地址')
@@ -117,21 +134,22 @@ export async function saveSetup(data: SetupData, d: SetupDraft, secret: string, 
   if (error) throw new Error(error)
   if (d.endpoint !== data.catalog.endpoint) await api.saveEndpoint(d.endpoint.trim())
   if (d.proxy !== data.catalog.proxy) await api.saveProxy(d.proxy.trim())
+  const servedName = setupServiceName(d)
   if (d.usage === 'center') {
-    if (!data.linked || secret.trim() || d.server.trim() !== data.center.server || d.userId.trim() !== data.center.user_id) {
-      await api.centerLogin({ server: d.server.trim(), user_id: d.userId.trim(), secret: secret.trim() })
-    }
     await api.centerConfigure({
       mode: d.mode, tag_backend: d.backend, tag_device: d.tagDevice, tag_precision: d.tagPrecision,
       nl_device: d.nlDevice,
       inference_source: d.engine === 'existing' ? 'existing' : 'local',
       nl_engine: d.engine === 'existing' ? 'llamacpp' : d.engine, nl_model: d.model,
       nl_precision: d.engine === 'existing' ? 'f16' : d.precision,
-      tag_url: d.url.trim(), served_name: d.servedName.trim(), out_dir: d.output.trim(),
-      hosting_mode: d.hosting, auto_upload: d.autoUpload, wait: d.wait,
+      tag_url: d.url.trim(), served_name: servedName.trim(), out_dir: d.output.trim(),
+      hosting_mode: 'passive', auto_upload: d.autoUpload, wait: false, idle_timeout: 0,
       resume_on_startup: d.resume, auto_download: true,
       ...(token.trim() ? { hf_token: token.trim(), remember_hf: false } : {}),
     })
+    if (!data.linked || secret.trim() || d.server.trim() !== data.center.server || d.userId.trim() !== data.center.user_id) {
+      await api.centerLogin({ server: d.server.trim(), user_id: d.userId.trim(), secret: secret.trim() })
+    }
   }
   const latest = await api.jobForm()
   const model = data.catalog.tag.find((m) => m.backend === d.backend)
@@ -141,7 +159,7 @@ export async function saveSetup(data: SetupData, d: SetupDraft, secret: string, 
     precision: d.tagPrecision, inputDir: d.input.trim(), outDir: d.output.trim(),
     hfRepo: '', hfFiles: [], packShardSel: [], multiGpu: false, hfProxy: '',
     setupInferenceSource: d.engine === 'existing' ? 'existing' : 'local',
-    vlmProvider: 'local', vlmUrl: d.url.trim(), vlmModel: d.servedName.trim(),
+    vlmProvider: 'local', vlmUrl: d.url.trim(), vlmModel: servedName.trim(),
     vllmEngine: d.engine === 'existing' ? 'llamacpp' : d.engine, vllmModelKey: d.model,
     vllmPrecision: d.engine === 'existing' ? 'f16' : d.precision,
     vllmDevice: d.nlDevice,

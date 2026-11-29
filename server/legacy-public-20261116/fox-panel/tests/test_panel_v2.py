@@ -937,7 +937,7 @@ def main() -> int:
               "script-src 'self'" in csp and "unsafe-inline" not in csp, csp)
         check("CSP 逐字等于 SPEC §7.1",
               csp == ("default-src 'self'; script-src 'self'; style-src 'self'; "
-                      "img-src 'self' data:; form-action 'self'; "
+                      "img-src 'self' data: blob:; form-action 'self'; "
                       "frame-ancestors 'none'"), csp)
         check("X-Frame-Options: DENY", hdr.get("x-frame-options") == "DENY",
               hdr.get("x-frame-options"))

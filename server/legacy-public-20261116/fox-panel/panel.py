@@ -151,7 +151,7 @@ SORT_LABEL = {"updated": "更新时间", "size": "大小", "id": "包名"}
 CSV_COLUMNS = ("repo", "id", "size", "sha256", "status", "owner",
                "claimed_at", "completed_at", "downloaded_at", "updated_at")
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; "
-       "img-src 'self' data:; form-action 'self'; frame-ancestors 'none'")
+       "img-src 'self' data: blob:; form-action 'self'; frame-ancestors 'none'")
 
 # 全量扫描（/api/packages、导出、单包兜底）在这台 1C/1GB 小机器上是重活：
 # 一次 20 万行能吃到几百 MiB，所以既缓存又限流，别让并发各扫一遍。
@@ -352,8 +352,13 @@ class Upstream:
             # 上游返回了 HTML 错误页之类：当上游故障处理，别让面板 500
             raise UpstreamError(f"上游返回的不是合法 JSON（{len(raw)} 字节）") from e
 
-    def summary(self) -> dict:
-        return self.get("/packages?limit=1", timeout=SUMMARY_TIMEOUT)
+    def summary(self, *, cache: bool = True) -> dict:
+        try:
+            return self.get("/admin/v1/package-summary", cache=cache, timeout=SUMMARY_TIMEOUT)
+        except UpstreamError as exc:
+            if exc.code != 404:
+                raise
+            return self.get("/packages?limit=1", cache=cache, timeout=SUMMARY_TIMEOUT)
 
     @staticmethod
     def _read_note(path: str, started: float, reason: str) -> None:
@@ -2294,7 +2299,14 @@ class PanelHandler(BaseHTTPRequestHandler):
             return self._static("delivery.js", "", "application/javascript; charset=utf-8")
         if path == '/static/result-exports.js':
             return self._static('result-exports.js','','application/javascript; charset=utf-8')
-        if path in ('/static/ai-access.js', '/static/ai-access.css', '/static/offline-jobs.js', '/static/offline-workorders.js', '/static/offline-workorders.css', '/static/workspace-sections.js', '/static/workspace-sections.css'):
+        if path in ('/static/image-review.js', '/static/image-review.css'):
+            return self._static(path.rsplit('/', 1)[1], '', 'application/javascript; charset=utf-8' if path.endswith('.js') else 'text/css; charset=utf-8')
+        if path in ('/static/monitor.css', '/static/monitor.js', '/static/monitor-charts.js'):
+            content_type = 'application/javascript' if path.endswith('.js') else 'text/css'
+            return self._static(path.rsplit('/', 1)[1], '', content_type + '; charset=utf-8')
+        if path == '/static/client-versions.js':
+            return self._static('client-versions.js', '', 'application/javascript; charset=utf-8')
+        if path in ('/static/nl-language.js', '/static/nl-language.css', '/static/image-statistics.js', '/static/image-statistics.css', '/static/ai-access.js', '/static/ai-access.css', '/static/offline-jobs.js', '/static/offline-workorders.js', '/static/offline-workorders.css', '/static/workspace-sections.js', '/static/workspace-sections.css', '/static/workspace-dispatch.js'):
             return self._static(path.rsplit('/',1)[1], '', 'application/javascript; charset=utf-8' if path.endswith('.js') else 'text/css; charset=utf-8')
         if path.startswith('/share/results/'):
             from result_downloads import stream
@@ -2314,6 +2326,16 @@ class PanelHandler(BaseHTTPRequestHandler):
             return self._redirect("/login", {"Set-Cookie": [
                 self._clear_cookie(), f"{CSRF_COOKIE}=; Path=/; Max-Age=0; SameSite=Lax"]})
 
+        if path == '/monitor':
+            return self._static('monitor.html', '', 'text/html; charset=utf-8', cache='no-store')
+        if path == '/api/monitor':
+            headers = {'Cache-Control': 'no-store'}
+            try:
+                data = self.up.get('/admin/v1/monitor')
+            except (UpstreamError, ValueError):
+                return self._json(503, {'error': '监控数据暂不可用'}, headers)
+            return self._json(200, data, headers)
+
         if not self._cookie_user():
             if path.startswith("/api/"):
                 return self._json(401, {"error": "未登录"})
@@ -2328,9 +2350,10 @@ class PanelHandler(BaseHTTPRequestHandler):
                 "__VER__": VERSION, "__UPSTREAM__": esc_upstream}, cache="no-store")
         if path == '/offline-workorders':
             return self._static('offline-workorders.html', '', 'text/html; charset=utf-8', cache='no-store')
+        if path == '/image-review':
+            return self._static('image-review.html', '', 'text/html; charset=utf-8', cache='no-store')
         if path == '/ai-access':
             return self._static('ai-access.html', '', 'text/html; charset=utf-8', cache='no-store')
-
         if path.startswith("/api/"):
             return self._api(path)
 
@@ -2339,7 +2362,7 @@ class PanelHandler(BaseHTTPRequestHandler):
     def do_HEAD(self) -> None:                      # noqa: N802
         """只回头部：给探活/监控用（不返回页面内容）。"""
         path = urllib.parse.urlparse(self.path).path
-        code = 200 if path in ("/", "/login", "/static/app.css", "/static/app.js") else 404
+        code = 200 if path in ("/", "/login", "/monitor", "/static/app.css", "/static/app.js") else 404
         self._send(code, b"", "text/html; charset=utf-8")
 
     def do_POST(self) -> None:                      # noqa: N802
@@ -2358,7 +2381,7 @@ class PanelHandler(BaseHTTPRequestHandler):
         if path == "/logout":
             return self._redirect("/login", {"Set-Cookie": [
                 _CLEAR_COOKIE, f"{CSRF_COOKIE}=; Path=/; Max-Age=0; SameSite=Lax"]})
-        if path in ("/api/delivery/settings", "/api/delivery/repos", "/api/managed/commands", "/api/history/check", "/api/workspace-dispatch", "/api/offline-export", "/api/offline-cancel", "/api/offline-delete", "/api/offline-import", "/api/offline-import-upload", "/api/scheduling", "/api/source-catalog"):
+        if path in ("/api/delivery/settings", "/api/delivery/repos", "/api/managed/commands", "/api/history/check", "/api/workspace-dispatch", "/api/offline-export", "/api/offline-cancel", "/api/offline-delete", "/api/offline-import", "/api/offline-import-upload", "/api/scheduling", "/api/source-catalog", "/api/image-review"):
             return self._write_post(path)
         if path == "/api/write/preview" or path in WRITE_PATH_ACTION:
             return self._write_post(path)
@@ -2481,6 +2504,15 @@ class PanelHandler(BaseHTTPRequestHandler):
 
     def _api(self, path: str) -> None:
         q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        if path == '/api/image-review':
+            try:
+                return self._json(200, self.up.get('/admin/v1/image-review?' + urllib.parse.urlencode({k: v[0] for k, v in q.items()}), cache=False, timeout=180))
+            except UpstreamError as exc:
+                try:
+                    message = json.loads(exc.body).get('error', '')
+                except (ValueError, TypeError):
+                    message = ''
+                return self._json(exc.code or 502, {'error': message or '图片抽查暂不可用，请检查来源配置、索引状态和访问权限'})
         if path=='/api/ai-access':
             from ai_access.routes import management
             return management(self,'GET')
@@ -2491,6 +2523,13 @@ class PanelHandler(BaseHTTPRequestHandler):
         if path == "/api/write/preview" or path in WRITE_PATH_ACTION:
             return self._json(405, {"error": "方法不允许"}, {"Allow": "POST"})
         try:
+            if path == '/api/client-versions':
+                return self._json(200, self.up.get('/admin/v1/client-versions', cache=False))
+            if path == '/api/nl-language':
+                query = urllib.parse.urlencode({'repo': (q.get('repo') or [''])[0]})
+                return self._json(200, self.up.get('/admin/v1/nl-language?' + query, cache=False))
+            if path == '/api/image-statistics':
+                return self._json(200, self.up.get('/admin/v1/image-statistics', cache=False))
             if path == '/api/dispatch-plan':
                 from dispatch_exports import download
                 return download(self, q)
@@ -2994,11 +3033,11 @@ class PanelHandler(BaseHTTPRequestHandler):
             return self._json(429, {"ok": False, "error": "操作过于频繁，请稍后再试",
                                     "code": "rate_limited", "retry_after": secs},
                               {"Retry-After": str(secs)})
-        if path in ("/api/managed/commands", "/api/history/check", "/api/workspace-dispatch", "/api/offline-export", "/api/offline-cancel", "/api/offline-delete", "/api/offline-import", "/api/scheduling", "/api/source-catalog"):
+        if path in ("/api/managed/commands", "/api/history/check", "/api/workspace-dispatch", "/api/offline-export", "/api/offline-cancel", "/api/offline-delete", "/api/offline-import", "/api/scheduling", "/api/source-catalog", "/api/image-review"):
             try:
                 status, raw, headers = self.up.post(
                     "/admin/v1/" + path[len("/api/"):], data, self._write_headers(),
-                    timeout=WRITE_SLOW_TIMEOUT if path in ('/api/offline-import', '/api/offline-export') or path == '/api/source-catalog' and data.get('action') in ('resolve_batch','configure_artist','reinject_artist','detect_artist') else WRITE_UPSTREAM_TIMEOUT)
+                    timeout=WRITE_SLOW_TIMEOUT if path in ('/api/offline-import', '/api/offline-export', '/api/image-review') or path == '/api/source-catalog' and data.get('action') in ('resolve_batch','configure_artist','reinject_artist','detect_artist') else WRITE_UPSTREAM_TIMEOUT)
             except UpstreamError:
                 return self._json(503, {"error": "托管服务暂时不可用，请稍后重试"})
             if path == '/api/offline-import' and status == 200:self.up.invalidate()

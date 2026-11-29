@@ -77,8 +77,8 @@ def check(request: TextRequest):
 @router.post("/text-encoding/prepare")
 def prepare():
     from ..text_encoding.download import prepare as download
-    from .models import proxy_url
+    from .models import endpoint_url, proxy_url
     try:
-        return download(proxy=proxy_url())
+        return download(proxy=proxy_url(), base=endpoint_url())
     except (RuntimeError, ValueError, OSError) as exc:
         raise HTTPException(400, str(exc)) from exc

@@ -10,11 +10,12 @@ type FormSection = {
   content: ReactNode
 }
 
-export function FormSections({ label, sections, value, onChange }: {
+export function FormSections({ label, sections, value, onChange, trailing }: {
   label: string
   sections: FormSection[]
   value?: string
   onChange?: (id: string) => void
+  trailing?: ReactNode
 }) {
   const prefix = useId()
   const [selected, setSelected] = useState(sections[0].id)
@@ -37,6 +38,7 @@ export function FormSections({ label, sections, value, onChange }: {
 
   return <div className="min-w-0 space-y-3.5">
     <LayoutGroup id={prefix}>
+    <div className="flex flex-wrap items-center justify-between gap-2">
     <div role="tablist" aria-label={label} className="lx-tabs">
       {sections.map((section, index) => <button
         key={section.id}
@@ -58,6 +60,8 @@ export function FormSections({ label, sections, value, onChange }: {
         />}
         <span className="relative">{section.title}</span>
       </button>)}
+    </div>
+    {trailing}
     </div>
     </LayoutGroup>
     {/* 保留所有分组的组件实例，切换时不重置输入、文件选择和折叠状态。 */}

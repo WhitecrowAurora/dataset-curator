@@ -26,9 +26,10 @@ _NAME_TO_CC: list[tuple[str, tuple[int, int]]] = [
     (r"\bRTX\s*50\d0\b|\bRTX\s*PRO\s*6000\b|\bGB20\d\b", (12, 0)),
     (r"\bH100\b|\bH200\b|\bGH200\b", (9, 0)),
     (r"\bL40\b|\bL4\b|\bRTX\s*40\d0\b|\bRTX\s*6000\s*Ada\b", (8, 9)),
-    (r"\bA100\b|\bA6000\b|\bA5000\b|\bA4000\b", (8, 0)),
-    (r"\bRTX\s*30\d0\b|\bA10\b|\bA40\b", (8, 6)),
+    (r"\bA100\b|\bA30\b|\bCMP\s*170\s*HX\b", (8, 0)),
+    (r"\bRTX\s*30\d0\b|\bA10\b|\bA40\b|\bA6000\b|\bA5000\b|\bA4000\b", (8, 6)),
     (r"\bRTX\s*20\d0\b|\bT4\b", (7, 5)),
+    (r"\bV100(?:S)?\b|\bTITAN\s*V\b", (7, 0)),
 ]
 
 

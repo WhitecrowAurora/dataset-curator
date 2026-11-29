@@ -28,6 +28,9 @@ class SamplingPreparation:
         self.marks = torch.zeros(logits.shape, device=logits.device, dtype=torch.int32)
         self.epoch = 0
 
+    def matches(self, logits):
+        return self.marks.shape == logits.shape and self.marks.device == logits.device
+
     def __call__(self, logits, histories, options, active):
         batch, width = logits.shape
         tails = [history[-option.repeat_last_n:] if enabled and option.repeat_penalty != 1

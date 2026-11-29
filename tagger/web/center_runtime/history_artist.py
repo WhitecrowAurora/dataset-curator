@@ -14,8 +14,8 @@ from ...text_encoding.tokenizer import TrainingText
 class ReviewRequired(ValueError):
     def __init__(self, stats):
         self.report = {'artist_reinject': stats}
-        super().__init__(f"已保留成功补注入结果；{stats['review_count']} 条画师前缀需核对，尚未回传。"
-                         '核对后可使用强制重新注入，无需启动模型')
+        super().__init__(f"另有 {stats['review_count']} 条画师前缀需要人工核对，暂未回传。"
+                         '请查看图片 ID 和原文后选择处理方式')
 
 
 
@@ -112,4 +112,6 @@ def rewrite(files, expected, table, annotation, *, force, cancel):
         shutil.copy2(path,backup)
         write_bytes(path,encoded)
     review = list({(v['image_id'],v['part']):v for v in issues}.values())
-    return {**stats, 'source': table['source'], 'review_count':len(review), 'review_samples':review[:100]}
+    ids = list(dict.fromkeys(v['image_id'] for v in review))
+    return {**stats, 'source': table['source'], 'review_count':len(review), 'image_count':len(ids),
+            'image_ids':ids, 'review_samples':review[:100]}

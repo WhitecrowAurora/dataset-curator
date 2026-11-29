@@ -3,7 +3,7 @@ import { api, type CenterExecution, type CenterOptions } from '../../lib/api'
 import { ChoiceGrid, ToggleRow } from '../ui/controls'
 import { SettingRow } from '../ui/launcher'
 import { AdvancedSettings } from '../ui/FormSections'
-import { ENGINE_LABELS, enginePrecisions } from '../../lib/nlEngines'
+import { ENGINE_LABELS, TORII_MODEL, enginePrecisions } from '../../lib/nlEngines'
 import { PRECISION_LABELS } from '../../lib/setup'
 import { ConcurrencyControl } from '../ui/ConcurrencyControl'
 
@@ -20,7 +20,6 @@ const LABELS: Record<string, string> = {
   active: '主动模式', passive: '被动模式', local: '本机服务', existing: '已有服务',
   ...PRECISION_LABELS, none: 'NL',
 }
-const TORII_MODEL = 'torii-gate-0.5'
 
 type ExecutionSettingsProps = {
   value: CenterExecution; onChange: (value: CenterExecution) => void; mode: string;
@@ -121,7 +120,7 @@ export function ExecutionSettings({ value, onChange, mode, disabled, token, onTo
             </option>)}
           </select>
         </SettingRow>
-        {torii && <p className="text-xs text-lx-dim">动漫描述模型 · Q6_K 权重（沿用「模型管理」路径）。</p>}
+        {torii && <p className="text-xs text-lx-dim">当前 Torii Q6_K 权重支持 lulynx 和 llama.cpp。</p>}
         <AdvancedSettings title="高级：描述设备与显存">
           <SettingRow label="NL 设备">{device('nl_device')}</SettingRow>
           {!torii && <SettingRow label="模型上下文长度" help="native 默认 4096">
@@ -145,11 +144,10 @@ export function ExecutionSettings({ value, onChange, mode, disabled, token, onTo
           aria-label="服务模型名" onChange={(e) => put('served_name', e.target.value)} />
       </SettingRow>
         <SettingRow label="NL 并发" help={localTorii ? (value.nl_engine === 'native'
-          ? 'native 支持 1~256（自动为 2）' : 'llama.cpp 固定 1 槽') : undefined}
-          notice={localTorii && value.nl_engine !== 'native' && value.concurrency > 1
-            ? '当前 llama.cpp 引擎将使用并发 1。' : ''}>
-          {torii && value.nl_engine === 'native'
-            ? <ConcurrencyControl value={value.concurrency} onChange={(v) => put('concurrency', v)} disabled={disabled} />
+          ? 'native 支持 1~256（自动为 2）' : 'llama.cpp 支持 1~64（自动为 2）；并发越大越占显存，可用并发探测选档') : undefined}>
+          {torii && (value.nl_engine === 'native' || value.nl_engine === 'llamacpp')
+            ? <ConcurrencyControl value={value.concurrency} onChange={(v) => put('concurrency', v)}
+                max={value.nl_engine === 'native' ? 256 : 64} disabled={disabled} />
             : number('concurrency', 64)}
         </SettingRow>
       {!offline && <ToggleRow checked={value.allow_remote_concurrency} onChange={(v) => put('allow_remote_concurrency',v)}

@@ -27,6 +27,13 @@ def write(store, dispatch, body, actor):
     with store._write_lock:
         c = store.conn()
         try:
+            if isinstance(body, dict) and body.get('action') == 'repository_settings':
+                from .repository_settings import update
+                with dispatch._Tx(c):
+                    result = update(c, body, actor)
+                    store.event(c, 'repository_settings', body['repo'], None, actor,
+                                'operation=' + str(body.get('operation')))
+                    return result
             if isinstance(body, dict) and body.get('action') == 'automation':
                 from .control import update, overview
                 with dispatch._Tx(c):

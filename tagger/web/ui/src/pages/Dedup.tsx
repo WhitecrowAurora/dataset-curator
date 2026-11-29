@@ -26,7 +26,7 @@ const STATUS_LABEL: Record<string, string> = {
   failed: '失败',
 }
 
-export function Dedup() {
+export function Dedup({ embedded = false }: { embedded?: boolean }) {
   const [inputDir, setInputDir] = useState('')
   // 两个目录共用同一个选择窗口，靠这个值记住"这次是给谁挑"。
   const [picker, setPicker] = useState<'input' | 'out' | null>(null)
@@ -134,31 +134,35 @@ export function Dedup() {
 
   const summary = job?.summary ?? null
 
+  const dedupAction = running ? (
+    <button type="button" className="lx-btn-ghost" onClick={() => void stop()}>
+      <Square size={14} className="mr-1.5 inline" />
+      停止扫描
+    </button>
+  ) : (
+    <button
+      type="button"
+      className="lx-btn-primary lx-launch-glow inline-flex items-center gap-1.5"
+      disabled={!canStart}
+      onClick={() => void start()}
+    >
+      <ScanSearch size={14} />
+      {busy ? '创建中…' : '开始扫描'}
+    </button>
+  )
+
   return (
-    <div className="mx-auto lx-page-enter flex max-w-6xl flex-col gap-3.5">
-      <PageHeader
-        icon={<Copy size={17} />}
-        eyebrow="去重"
-        title="素材查重"
-        actions={
-          running ? (
-            <button type="button" className="lx-btn-ghost" onClick={() => void stop()}>
-              <Square size={14} className="mr-1.5 inline" />
-              停止扫描
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="lx-btn-primary lx-launch-glow inline-flex items-center gap-1.5"
-              disabled={!canStart}
-              onClick={() => void start()}
-            >
-              <ScanSearch size={14} />
-              {busy ? '创建中…' : '开始扫描'}
-            </button>
-          )
-        }
-      />
+    <div className={embedded ? 'flex flex-col gap-3.5' : 'mx-auto lx-page-enter flex max-w-6xl flex-col gap-3.5'}>
+      {embedded ? (
+        <div className="flex items-center justify-end gap-2">{dedupAction}</div>
+      ) : (
+        <PageHeader
+          icon={<Copy size={17} />}
+          eyebrow="去重"
+          title="素材查重"
+          actions={dedupAction}
+        />
+      )}
 
       {error && <ErrorBox error={error} title="操作失败" />}
 

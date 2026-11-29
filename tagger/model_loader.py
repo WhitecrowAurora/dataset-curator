@@ -18,6 +18,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import sysconfig
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -70,7 +71,14 @@ class ServerHandle:
         try:
             self.process.wait(timeout=30)
         except subprocess.TimeoutExpired:
-            self.process.kill()
+            if platform.system() == 'Windows':
+                self.process.kill()
+            else:
+                try:
+                    os.killpg(os.getpgid(self.process.pid), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            self.process.wait(timeout=10)
 
 
 # CUDA MPS（Multi-Process Service）相关环境变量。只要出现任何一个，
@@ -109,7 +117,12 @@ def check_mps() -> None:
     )
 
 
-def check_environment() -> None:
+def _vllm_executable() -> str | None:
+    scripts = sysconfig.get_path("scripts")
+    return (shutil.which("vllm", path=scripts) if scripts else None) or shutil.which("vllm")
+
+
+def check_environment(*, require_installed: bool = True) -> None:
     """vLLM 只在 Linux 上可用。Windows 需要 WSL2，这里提前拦住并给出指引。"""
     if platform.system() == "Windows":
         raise ConfigError(
@@ -118,9 +131,9 @@ def check_environment() -> None:
             "  2) 在别的 Linux 机器上起服务，本机用 `tagger smoke --url http://host:8000` 连过去\n"
             "     （远程模式下 args 里的本地数据路径需要换成共享挂载或 http 地址）"
         )
-    if shutil.which("vllm") is None:
+    if require_installed and _vllm_executable() is None:
         raise ConfigError(
-            "找不到 vllm 命令。安装：pip install 'tagger[serve]' 或 pip install vllm"
+            f"找不到 vllm 命令。请在打标客户端使用的 Python 环境安装 vLLM：{sys.executable} -m pip install vllm"
         )
     check_mps()
 
@@ -138,7 +151,7 @@ def build_command(
     每个参数都对应一个会让输出口径漂移的变量，改动前请想清楚后果。
     """
     cmd: list[str] = [
-        "vllm",
+        _vllm_executable() or "vllm",
         "serve",
         profile.weights_path,
         "--served-model-name",

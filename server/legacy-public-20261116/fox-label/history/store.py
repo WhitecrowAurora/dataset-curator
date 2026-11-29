@@ -23,6 +23,7 @@ def ensure_schema(c):
       updated_at REAL NOT NULL);
     """)
     c.execute('CREATE INDEX IF NOT EXISTS idx_history_package ON history_checks(repo,package,source_sha256,status)')
+    c.execute('CREATE INDEX IF NOT EXISTS idx_history_device_package ON history_checks(device_id,user_id,repo,package,source_sha256,updated_at)')
     if 'annotation_json' not in {r[1] for r in c.execute('PRAGMA table_info(history_checks)')}:
         c.execute("ALTER TABLE history_checks ADD COLUMN annotation_json TEXT NOT NULL DEFAULT '{}'")
     if 'reinject_mode' not in {r[1] for r in c.execute('PRAGMA table_info(history_checks)')}:
@@ -206,6 +207,8 @@ def finish(store, dispatch, body):
         report = merge(c, check["repo"], check["package"], check["source_sha256"], proof["expected_ids"], artifact_rows, check['created_at'],
                        artist_normalized=bool(check.get('reinject_mode')),
                        annotation=json.loads(check['annotation_json']) if check.get('reinject_mode') else None)
+        if re.fullmatch('[0-9a-f]{64}', str(proof.get('local_fingerprint') or '')):
+            report['local_fingerprint'] = proof['local_fingerprint']
         # 当前旧调度仍独占整片；不能覆盖正在执行或预锁中的其它任务。
         if c.execute("SELECT 1 FROM leases WHERE repo=? AND pkg=? AND status='open'", (check["repo"], check["package"])).fetchone():
             raise ManagedError("该分片仍有有效任务，请先停止并释放任务，再重试补登记", 409)

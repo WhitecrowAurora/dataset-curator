@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Iterable, Iterator
 
 from .archive import IMAGE_SUFFIXES, sha256_of
+from .storage.archives import IndexedTarFile
 from .storage.discovery import check_stopped, sorted_files
 from .storage.pack_state import PackState
 
@@ -318,7 +319,7 @@ class ContainerReader:
             self._handles.move_to_end(source)
             return hit
         kind = container_kind(source) or "zip"
-        handle = (tarfile.open(source, "r:*") if kind == "tar"
+        handle = (IndexedTarFile.open(source, "r:*") if kind == "tar"
                   else zipfile.ZipFile(source, "r"))
         self._handles[source] = (kind, handle)
         while len(self._handles) > self._keep:

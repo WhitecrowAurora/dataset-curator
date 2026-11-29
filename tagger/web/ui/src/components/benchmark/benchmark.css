@@ -1,4 +1,4 @@
-.bn-page { max-width: 1320px; margin: 0 auto; padding: 30px 32px; display: grid; gap: 18px; }
+.bn-page { max-width: 72rem; margin: 0 auto; display: grid; gap: 18px; }
 .bn-page button:disabled { opacity: .45; cursor: not-allowed; }
 .bn-page-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 3px 0 8px; }
 .bn-eyebrow { color: var(--lx-text-dim); font: 10px var(--lx-font-mono); letter-spacing: .17em; margin-bottom: 10px; }

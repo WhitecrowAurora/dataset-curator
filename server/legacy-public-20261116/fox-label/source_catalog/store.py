@@ -26,6 +26,7 @@ def ensure_schema(c):
       rows_json TEXT NOT NULL,PRIMARY KEY(repo,pkg,source_sha256));
     CREATE TABLE IF NOT EXISTS source_manifests (repo TEXT NOT NULL,generation TEXT NOT NULL,revision TEXT NOT NULL,
       mapping INTEGER NOT NULL,PRIMARY KEY(repo,generation,revision));
+    CREATE INDEX IF NOT EXISTS idx_source_rejected ON source_rejections(repo,pkg,source_sha256) WHERE rows_json<>'[]';
     """)
 
 

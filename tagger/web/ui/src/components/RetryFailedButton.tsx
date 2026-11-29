@@ -92,7 +92,7 @@ export function RetryFailedButton({
         : book === null
           ? '正在检查失败项…'
           : todo > 0
-            ? `重打 ${todo} 张失败的图。仍失败会从分母剔除，明细进 excused.jsonl`
+            ? `重打 ${todo} 张失败的图。单图输出达到失败上限时记录为排除，服务故障可继续重试。`
             : book.excused > 0
               ? `没有待重试的失败项（另有 ${book.excused} 张已剔除的坏样本不会再试）`
               : '当前任务没有失败的图'

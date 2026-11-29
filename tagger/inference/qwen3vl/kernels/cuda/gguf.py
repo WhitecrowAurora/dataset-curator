@@ -44,10 +44,14 @@ def linear(x, packed, rows, kind, tile_rows=256):
             stream = torch.cuda.current_stream(x.device).cuda_stream
             functions = runtime.functions(x.device, KINDS[kind])
             if flat.shape[0] <= 8:
-                runtime.call(functions["gemv"], ((rows + 3) // 4, flat.shape[0], 1), 128, stream,
-                             [C.c_void_p(flat.data_ptr()), C.c_void_p(packed.data_ptr()),
-                              C.c_void_p(output.data_ptr()), C.c_int(rows), C.c_int(width),
-                              C.c_int(packed.stride(0))])
+                batch = flat.shape[0]
+                arguments = [C.c_void_p(flat.data_ptr()), C.c_void_p(packed.data_ptr()),
+                             C.c_void_p(output.data_ptr()), C.c_int(rows), C.c_int(width),
+                             C.c_int(packed.stride(0))]
+                if batch > 1:
+                    arguments.append(C.c_int(batch))
+                runtime.call(functions["gemv_batch" if batch > 1 else "gemv"],
+                             ((rows + 3) // 4, (batch + 3) // 4, 1), 128, stream, arguments)
             else:
                 # Decode several row tiles in one launch, but retain the original
                 # GEMM shapes and accumulation order (larger GEMMs change rounding).

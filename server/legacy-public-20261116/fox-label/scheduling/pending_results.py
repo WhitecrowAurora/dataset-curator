@@ -61,8 +61,8 @@ def finalize(c,repo,pkg,sha,report,device_id=None):
             c.execute(f"UPDATE packages SET {part}_status='done',{part}_by=? WHERE repo=? AND id=?",
                       (row['device_id'],repo,pkg))
             c.execute('DELETE FROM part_assignments WHERE repo=? AND pkg=? AND part=?', (repo,pkg,part))
-        c.execute("UPDATE leases SET status=?,closed_reason=? WHERE lease_id=? AND status='local_done'",
-                  ('done' if full else 'failed','uploaded' if full else 'upload_incomplete',row['lease_id']))
+        c.execute("UPDATE leases SET status=?,closed_reason=?,last_progress_at=? WHERE lease_id=? AND status='local_done'",
+                  ('done' if full else 'failed','uploaded' if full else 'upload_incomplete',time.time(),row['lease_id']))
         clear(c,row['lease_id'])
 
 

@@ -12,6 +12,7 @@ class Liveness(threading.Thread):
         super().__init__(daemon=True, name="center-liveness")
         self.cfg, self.leases, self.state, self.api = cfg, leases, state, api
         self.cancel = threading.Event()
+        self.finishing = threading.Event()
         self.rejected = set()
 
     def run(self):
@@ -29,7 +30,8 @@ class Liveness(threading.Thread):
                 observed.update(last_success_at=time.time(), error='')
                 self.rejected.update(result.get("rejected", []))
                 active = next((l for l in self.leases if l["kind"] == "active"), None)
-                if active and active["lease_id"] in self.rejected:
+                # 申报请求可能已关闭租约但响应尚未到达；此阶段由申报接口确认结果。
+                if active and active["lease_id"] in self.rejected and not self.finishing.is_set():
                     self.state.stop.set()
                 if not active and any(l['lease_id'] in self.rejected for l in self.leases):
                     self.state.stop.set()
@@ -41,6 +43,9 @@ class Liveness(threading.Thread):
                 break
         observed.update(in_flight=False, next_at=None)
         publish(self.leases, observed)
+
+    def begin_finish(self):
+        self.finishing.set()
 
     def finish(self):
         self.cancel.set()

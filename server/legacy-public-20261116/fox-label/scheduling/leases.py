@@ -108,6 +108,7 @@ def refresh(c, repo, pkg):
     row = c.execute("SELECT tag_status,nl_status FROM packages WHERE repo=? AND id=?", (repo, pkg)).fetchone()
     if row:
         complete = row["tag_status"] == row["nl_status"] == "done"
-        c.execute("UPDATE packages SET status=?,owner=? WHERE repo=? AND id=?",
+        c.execute("UPDATE packages SET status=?,owner=?,completed_at=CASE WHEN ? THEN completed_at ELSE NULL END"
+                  " WHERE repo=? AND id=?",
                   ("completed" if complete else "claimed" if active else "available",
-                   active["user_id"] if active else None, repo, pkg))
+                   active["user_id"] if active else None, complete, repo, pkg))

@@ -41,10 +41,12 @@ export function History({
   currentId,
   onOpenRun,
   onOpenResults,
+  embedded = false,
 }: {
   currentId: string
   onOpenRun: (id: string) => void
   onOpenResults: (id: string) => void
+  embedded?: boolean
 }) {
   const [jobs, setJobs] = useState<Snapshot[] | null>(null)
   const [loading, setLoading] = useState(false)
@@ -130,44 +132,50 @@ export function History({
     return () => window.clearTimeout(t)
   }, [note])
 
+  const historyActions = (
+    <>
+      {note && <span className="text-[11px] text-lx-muted">{note}</span>}
+      <button
+        type="button"
+        className="lx-btn-ghost inline-flex items-center gap-1.5 text-lx-danger"
+        onClick={() => void clearAll()}
+        disabled={clearing || loading || !jobs || jobs.length === 0}
+        title="清空历史列表（不删产物，不停任务）"
+      >
+        {clearing ? (
+          <Loader2 size={14} className="animate-spin" />
+        ) : (
+          <Trash2 size={14} />
+        )}
+        清空
+      </button>
+      <button
+        type="button"
+        className="lx-btn-ghost inline-flex items-center gap-1.5"
+        onClick={() => void load()}
+        disabled={loading}
+      >
+        <RefreshCw size={14} className={loading ? 'animate-spin' : undefined} />
+        刷新
+      </button>
+    </>
+  )
+
   return (
-    <div className="mx-auto lx-page-enter flex max-w-6xl flex-col gap-3.5">
-      <PageHeader
-        icon={<HistoryIcon size={17} />}
-        eyebrow="最近 20 条 · 含重启前的记录"
-        title="历史任务"
-        actions={
-          <>
-            {note && (
-              <span className="text-[11px] text-lx-muted">{note}</span>
-            )}
-            <button
-              type="button"
-              className="lx-btn-ghost inline-flex items-center gap-1.5 text-lx-danger"
-              onClick={() => void clearAll()}
-              // 空列表时不给点：点了也只是弹一个"清空 0 条"的确认框
-              disabled={clearing || loading || !jobs || jobs.length === 0}
-              title="清空历史列表（不删产物，不停任务）"
-            >
-              {clearing ? (
-                <Loader2 size={14} className="animate-spin" />
-              ) : (
-                <Trash2 size={14} />
-              )}
-              清空
-            </button>
-            <button
-              type="button"
-              className="lx-btn-ghost inline-flex items-center gap-1.5"
-              onClick={() => void load()}
-              disabled={loading}
-            >
-              <RefreshCw size={14} className={loading ? 'animate-spin' : undefined} />
-              刷新
-            </button>
-          </>
-        }
-      />
+    <div className={embedded ? 'flex flex-col gap-3.5' : 'mx-auto lx-page-enter flex max-w-6xl flex-col gap-3.5'}>
+      {embedded ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs text-lx-muted">最近 20 条 · 含重启前的记录</span>
+          <div className="flex items-center gap-2">{historyActions}</div>
+        </div>
+      ) : (
+        <PageHeader
+          icon={<HistoryIcon size={17} />}
+          eyebrow="最近 20 条 · 含重启前的记录"
+          title="历史任务"
+          actions={historyActions}
+        />
+      )}
 
       {error && <ErrorBox error={error} title="读不到任务列表" />}
 

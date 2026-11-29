@@ -37,12 +37,12 @@ def template_prefix(body):
     """只识别既有注入句式的完整画师段，不从普通正文猜作者。"""
     patterns = (
         r'^In the style of (?P<names>@[^@,，\n]+(?:, @[^@,，\n]+)*(?: and @[^@,，\n]+)?)(?:,\s*|，)',
-        r'^使用 (?P<names>@[^@、，\n]+(?:、@[^@、，\n]+)*) 的风格(?:，|, |$)',
+        r'^使用 (?P<names>@[^@、，\n]+(?:、@[^@、，\n]+)*)[ \t]*的风格(?:，|,[ \t]*|$)',
     )
     for pattern in patterns:
         match = re.match(pattern, body)
         if match:
-            return match.end(), re.split(r', @| and @|、@', match['names'][1:])
+            return match.end(), [name.strip() for name in re.split(r', @| and @|、@', match['names'][1:])]
     return None
 
 
@@ -69,6 +69,8 @@ def apply(raw, names, part, *, source, force=False, fit=None, review=False):
         artist_tag = templates.tag_of(names[0])
         old_tags = {templates.tag_of(n) for n in old}
         if not force and old_tags and artist_tag not in old_tags and any(t in old_tags for t in tags):
+            if review:
+                raise ArtistPrefixConflict(', '.join(t for t in tags if t in old_tags))
             return raw, False
         tags = [t for t in tags if t != artist_tag and (not force or t not in old_tags)]
         result['tags'] = [artist_tag, *tags]

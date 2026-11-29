@@ -57,6 +57,16 @@ def configure(model, device, backend="auto"):
     elif backend == "fla":
         raise ValueError("FLA 需要 Ampere 或更新的 CUDA GPU 及 flash-linear-attention 依赖")
 
+    if selected == "fla":
+        from .kernels.fla_recurrent import Recurrent
+
+        recurrent = Recurrent(recurrent)
+    elif selected == "torch" and torch.device(device).type == "cuda":
+        from .kernels.cuda.recurrent import Recurrent
+        from .linear_graph import ChunkGraph
+
+        chunk = ChunkGraph(chunk)
+        recurrent = Recurrent(recurrent)
     conv_update = getattr(reference, "torch_causal_conv1d_update", None)
     forward = _instance_forward(reference, chunk, recurrent) if conv_update is None else None
     for layer in model.model.language_model.layers:

@@ -13,16 +13,21 @@ def execute(history, *, submit, reinject='', candidate_id=''):
     errors = []
     try:
         history.phase('discovering', '自动识别本地历史产物')
+        history.comparison = {}
         discover(history.inventory)
         if history.cancel.is_set():
             history.phase('idle', '历史核对已停止，已完成结果保留')
             return
+        from .history_comparison import compare
+        if not reinject:
+            history.phase('checking', '正在对照本设备在服务器上的上报记录')
+            compare(history)
         if not submit:
-            history.phase('idle', '本地历史产物识别完成')
+            history.phase('idle', '本地产物与服务器对账完成')
             return
         items = [r for r in history.snapshot()['items'] if r['local_status'] == 'ready'
                  and (not candidate_id or r['id']==candidate_id)
-                 and (reinject or r['status'] not in ('registered', 'verifying', 'incomplete'))]
+                 and (reinject or r['remote_status'] == 'unreported')]
         if not items:
             history.phase('idle', '没有新增待上报产物；来源不明的结果可在下方补充关联')
             return
@@ -58,6 +63,7 @@ def execute(history, *, submit, reinject='', candidate_id=''):
             history.phase('idle', '历史核对已停止，已完成结果保留')
             return
         session.poll(state, {}, inventory=[])
+        compare(history)
         history.phase('failed' if errors else 'completed',
                       '；'.join(errors) if errors else '核对并上报完成，缺项分片已保留成功结果并等待续做')
     except Exception as exc:

@@ -1,5 +1,6 @@
 """历史 JSONL 全量对账；客户端与中心使用同一份标准库实现。"""
 import hashlib
+import gzip
 import json
 
 from .payload import payload_done
@@ -89,15 +90,21 @@ def reconcile(expected, rows):
                 if status != "missing" and (old.get("status") != "excluded" or status == "excluded"):
                     target["outcomes"][part] = {"status": status, "reason": reason}
     counts = {part: dict(success=0, excluded=0, failed=0, missing=0) for part in PARTS}
+    images = dict(seen=0, excluded=0, failed=0)
     normalized = []
     for iid in sorted(known):
         row = merged.get(iid, {"image_id": iid, "tag": "", "nl": "", "outcomes": {}})
+        states = set()
         for part in PARTS:
             status = "success" if payload_done(part, row[part]) else row["outcomes"].get(part, {}).get("status", "missing")
             counts[part][status] += 1
+            states.add(status)
+        images['seen'] += bool(states - {'missing'})
+        for status in ('excluded', 'failed'):
+            images[status] += status in states
         normalized.append(row)
     complete = [part for part in PARTS if not counts[part]["missing"] and not counts[part]["failed"] and part not in conflicted]
-    report = {"expected": len(known), "ids_sha256": ids_digest(known), "parts": counts,
+    report = {"expected": len(known), "ids_sha256": ids_digest(known), "parts": counts, "images": images,
               "complete_parts": complete, "accounted": all(not counts[p]["missing"] for p in PARTS),
               "ok": len(complete) == 2, "conflicts": problems[:100], "duplicates": duplicates}
     return normalized, report
@@ -105,7 +112,8 @@ def reconcile(expected, rows):
 
 def read_rows(paths):
     for path in paths:
-        with open(path, encoding="utf-8") as stream:
+        opener = gzip.open if str(path).endswith('.gz') else open
+        with opener(path, 'rt', encoding="utf-8") as stream:
             for number, line in enumerate(stream, 1):
                 if not line.strip():
                     continue

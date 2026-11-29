@@ -1,26 +1,22 @@
 import { useCallback, useEffect, useState } from 'react'
 import {
   Boxes,
-  ChartSpline,
   Copy,
-  Download,
-  FileJson,
+  ExternalLink,
   GitCompareArrows,
   Gauge,
   History,
   Layers,
   ListChecks,
   Merge,
-  Package,
   PlayCircle,
   PlusCircle,
   Settings2,
-  ShieldCheck,
   UploadCloud,
   Waypoints,
-  Wrench,
 } from 'lucide-react'
 import { api, type CenterBrief, type Health } from './lib/api'
+import { briefConnection, connectionDotColor } from './components/center/connectionStatus'
 import { cn } from './lib/cn'
 import { applyTheme, readTheme, type Theme } from './lib/theme'
 import { readProgressInterval, writeProgressInterval } from './lib/prefs'
@@ -29,22 +25,18 @@ import type { NavItem } from './layout/Sidebar'
 import { NewJob } from './pages/NewJob'
 import { ResidentJobs } from './components/ResidentJobs'
 import { Results } from './pages/Results'
-import { History as HistoryPage } from './pages/History'
-import { Stats } from './pages/Stats'
+import { HistoryStats } from './pages/HistoryStats'
+import { PrepHub } from './pages/PrepHub'
 import { Packaging } from './pages/Packaging'
-import { Upload } from './pages/Upload'
-import { Manifests } from './pages/Manifests'
-import { Dedup } from './pages/Dedup'
-import { Models } from './pages/Models'
-import { Downloads } from './pages/Downloads'
-import { TagManage } from './pages/TagManage'
+import { ArtifactTools } from './pages/ArtifactTools'
 import { Conflicts } from './pages/Conflicts'
-import { Deps } from './pages/Deps'
-import { Settings } from './pages/Settings'
-import { Tools } from './pages/Tools'
+import { TransferHub } from './pages/TransferHub'
+import { Models } from './pages/Models'
 import { Center } from './pages/Center'
 import { Benchmark } from './pages/Benchmark'
+import { SystemHub } from './pages/SystemHub'
 import { DispatchPlanNotice } from './components/center/DispatchPlanNotice'
+import { ArtistReview } from './components/center/ArtistReview'
 import { GlobalProgress } from './components/GlobalProgress'
 import { SelfCheckDialog } from './components/SelfCheckDialog'
 import { ResumeBanner } from './components/ResumeBanner'
@@ -108,9 +100,9 @@ export default function App() {
   const [setupOpen, setSetupOpen] = useState(false)
   const [route, setRoute] = useState<Route>(() => parseRoute(location.hash))
   const [health, setHealth] = useState<Health | null>(null)
-  // 顶栏那盏灯只管"有没有身份"，所以走 /api/center/status（只读本地文件），
-  // 不拉 /api/center —— 后者要问一次调度中心，服务端挂掉时每轮要等 6 秒。
+  // 顶栏使用轻量状态接口；托管时复用轮询观测，不额外探测远端。
   const [center, setCenter] = useState<CenterBrief | null>(null)
+  const centerConnection = briefConnection(center)
   const [theme, setTheme] = useState<Theme>(() => readTheme())
   // 自检是弹窗不是页面：它只回答"这台机器现在能不能干活"，
   // 没有需要反复回来看的状态，占一个路由位不值得。
@@ -146,7 +138,7 @@ export default function App() {
   // 比 health 勤一点：在调度中心页点了「连接」之后，顶栏的灯要跟着变色，
   // 等 15 秒才亮像是在说"没连上"。
   const refreshCenter = useCallback(() => {
-    api.centerBrief().then(setCenter).catch(() => setCenter(null))
+    return api.centerBrief().then(setCenter).catch(() => setCenter(null))
   }, [])
 
   useEffect(() => {
@@ -215,17 +207,10 @@ export default function App() {
     },
     {
       key: 'history',
-      label: '历史任务',
+      label: '历史与统计',
       icon: <History size={15} />,
-      active: route.name === 'history',
+      active: route.name === 'history' || route.name === 'stats',
       onClick: () => go('/history'),
-    },
-    {
-      key: 'stats',
-      label: '统计',
-      icon: <ChartSpline size={15} />,
-      active: route.name === 'stats',
-      onClick: () => go('/stats'),
     },
     {
       key: 'results',
@@ -237,34 +222,12 @@ export default function App() {
       onClick: () => resultsId && go(`/results/${resultsId}`),
     },
     {
-      key: 'tag-manage',
-      label: '打标管理',
+      key: 'prep',
+      label: '素材准备',
       section: '数据',
-      icon: <Merge size={15} />,
-      active: route.name === 'tag-manage',
-      hint: '合并 JSON / 配对',
-      onClick: () => go('/tag-manage'),
-    },
-    {
-      key: 'tools',
-      label: '工具',
-      icon: <Wrench size={15} />,
-      active: route.name === 'tools',
-      hint: '清洗 JSONL 标签',
-      onClick: () => go('/tools'),
-    },
-    {
-      key: 'conflicts',
-      label: '冲突与决策',
-      icon: <GitCompareArrows size={15} />,
-      active: route.name === 'conflicts',
-      onClick: () => go('/conflicts'),
-    },
-    {
-      key: 'dedup',
-      label: '去重',
       icon: <Copy size={15} />,
-      active: route.name === 'dedup',
+      active: route.name === 'dedup' || route.name === 'downloads',
+      hint: '查重 / 分片下载',
       onClick: () => go('/dedup'),
     },
     {
@@ -276,18 +239,27 @@ export default function App() {
       onClick: () => go('/packaging'),
     },
     {
-      key: 'upload',
-      label: '回传',
-      icon: <UploadCloud size={15} />,
-      active: route.name === 'upload',
-      onClick: () => go('/upload'),
+      key: 'artifact-tools',
+      label: '产物整理',
+      icon: <Merge size={15} />,
+      active: route.name === 'tag-manage' || route.name === 'tools',
+      hint: 'JSON 合并 / 标签清洗',
+      onClick: () => go('/tag-manage'),
     },
     {
-      key: 'manifests',
-      label: '打标清单',
-      icon: <FileJson size={15} />,
-      active: route.name === 'manifests',
-      onClick: () => go('/manifests'),
+      key: 'conflicts',
+      label: '冲突与决策',
+      icon: <GitCompareArrows size={15} />,
+      active: route.name === 'conflicts',
+      onClick: () => go('/conflicts'),
+    },
+    {
+      key: 'transfer',
+      label: '回传与清单',
+      icon: <UploadCloud size={15} />,
+      active: route.name === 'upload' || route.name === 'manifests',
+      hint: '产物回传 / 清单进度',
+      onClick: () => go('/upload'),
     },
     {
       key: 'models',
@@ -298,36 +270,18 @@ export default function App() {
       onClick: () => go('/models'),
     },
     {
-      key: 'benchmark', label: '并发测试', icon: <Gauge size={15} />,
-      active: route.name === 'benchmark', onClick: () => go('/benchmark'),
+      key: 'benchmark',
+      label: '并发测试',
+      icon: <Gauge size={15} />,
+      active: route.name === 'benchmark',
+      onClick: () => go('/benchmark'),
     },
     {
-      key: 'downloads',
-      label: '分片下载',
-      icon: <Download size={15} />,
-      active: route.name === 'downloads',
-      onClick: () => go('/downloads'),
-    },
-    {
-      key: 'deps',
-      label: '依赖检测',
-      icon: <Package size={15} />,
-      active: route.name === 'deps',
-      onClick: () => go('/deps'),
-    },
-    {
-      key: 'selfcheck',
-      label: '部署自检',
-      icon: <ShieldCheck size={15} />,
-      active: selfCheckOpen,
-      hint: '环境验证与试跑',
-      onClick: () => setSelfCheckOpen(true),
-    },
-    {
-      key: 'settings',
-      label: '设置',
+      key: 'system',
+      label: '系统与环境',
       icon: <Settings2 size={15} />,
-      active: route.name === 'settings',
+      active: route.name === 'settings' || route.name === 'deps' || selfCheckOpen,
+      hint: '设置 / 依赖 / 部署自检',
       onClick: () => go('/settings'),
     },
   ]
@@ -355,19 +309,13 @@ export default function App() {
           <button
             type="button"
             onClick={() => go('/center')}
-            title={
-              center?.online
-                ? `已连接调度中心${center.user_id ? `（${center.user_id}）` : ''}`
-                : center?.linked
-                  ? `连不上调度中心：${center.reason || '检查网络或总机是否在跑'}`
-                  : '还没连调度中心'
-            }
+            title={`${centerConnection.label}${centerConnection.error ? `：${centerConnection.error}` : ''}`}
             className="flex w-full items-center gap-2 rounded-lx-sm px-1.5 py-1.5 text-left text-[10.5px] text-lx-muted transition-colors hover:bg-[color-mix(in_srgb,var(--lx-text)_5%,transparent)] hover:text-lx-secondary"
           >
             <span
               className={cn(
                 'h-1.5 w-1.5 shrink-0 rounded-full',
-                center?.online ? 'bg-lx-success' : 'bg-lx-warning',
+                connectionDotColor(centerConnection.tone),
               )}
               aria-hidden="true"
             />
@@ -376,14 +324,18 @@ export default function App() {
                 ? center.running
                   ? `调度中 · ${center.user_id || '已连接'}`
                   : `已连接 · ${center.user_id || '待命'}`
-                : center?.linked
-                  ? '调度中心连不上'
-                  : '未连接调度中心'}
+                : centerConnection.label}
             </span>
           </button>
-          <p className="px-1 pt-1 text-[10px] leading-relaxed text-lx-dim">
-            本机服务 · 只监听 127.0.0.1
-          </p>
+          <button
+            type="button"
+            onClick={() => window.open(window.location.href, '_blank', 'noopener,noreferrer')}
+            title={`在默认浏览器打开 ${window.location.origin}`}
+            className="mt-1 flex w-full items-center gap-2 rounded-lx-sm px-1.5 py-1.5 text-left text-[10.5px] text-lx-muted transition-colors hover:bg-[color-mix(in_srgb,var(--lx-text)_5%,transparent)] hover:text-lx-secondary"
+          >
+            <ExternalLink size={12} className="shrink-0" />
+            <span className="truncate">转到浏览器</span>
+          </button>
         </>
       }
       statusBar={
@@ -393,6 +345,7 @@ export default function App() {
       {/* 放在所有页面之前：用户下次打开往往就是来接着昨天那个活儿的，
           不该先去某个页面里找一圈。 */}
       <ResumeBanner onOpen={openJob} />
+      <ArtistReview notice={center?.artist_review} refresh={refreshCenter} />
       <DispatchPlanNotice connected={Boolean(center?.linked)} centerPage={route.name === 'center'} onOpen={() => go('/center')} />
 
       {/* 任务收尾弹窗：长任务跑完/失败时，用户多半不在那个页面上。 */}
@@ -411,8 +364,12 @@ export default function App() {
       </div>
       {route.name === 'models' && <Models />}
       {route.name === 'benchmark' && <Benchmark />}
-      {route.name === 'downloads' && <Downloads />}
-      {route.name === 'tag-manage' && <TagManage />}
+      {(route.name === 'dedup' || route.name === 'downloads') && (
+        <PrepHub tab={route.name} onTab={(t) => go(`/${t}`)} />
+      )}
+      {(route.name === 'tag-manage' || route.name === 'tools') && (
+        <ArtifactTools tab={route.name} onTab={(t) => go(`/${t}`)} />
+      )}
       {route.name === 'conflicts' && <Conflicts />}
       <ResidentJobs
         jobId={route.name === 'run' ? route.id : null}
@@ -423,26 +380,28 @@ export default function App() {
       {route.name === 'results' && (
         <Results key={route.id} jobId={route.id} onBack={() => go(`/run/${route.id}`)} />
       )}
-      {route.name === 'history' && (
-        <HistoryPage
+      {(route.name === 'history' || route.name === 'stats') && (
+        <HistoryStats
+          tab={route.name}
+          onTab={(t) => go(`/${t}`)}
           currentId={runningId || lastJobId}
           onOpenRun={openJob}
           onOpenResults={(id) => go(`/results/${id}`)}
         />
       )}
-      {route.name === 'upload' && <Upload />}
-      {route.name === 'manifests' && <Manifests />}
-      {route.name === 'dedup' && <Dedup />}
+      {(route.name === 'upload' || route.name === 'manifests') && (
+        <TransferHub tab={route.name} onTab={(t) => go(`/${t}`)} />
+      )}
       {route.name === 'packaging' && <Packaging />}
-      {route.name === 'stats' && <Stats />}
-      {route.name === 'deps' && <Deps />}
-      <div className={route.name === 'tools' ? undefined : 'hidden'}><Tools /></div>
       {/* 登录成功要立刻唤醒顶栏的灯，别等下一轮轮询 */}
       {route.name === 'center' && <Center key={setupForm ? JSON.stringify(setupForm) : 'initial'} onLinked={refreshCenter} />}
-      {route.name === 'settings' && (
-        <Settings
+      {(route.name === 'settings' || route.name === 'deps') && (
+        <SystemHub
+          tab={route.name}
+          onTab={(t) => go(`/${t}`)}
           progressInterval={progressInterval}
           onProgressInterval={changeProgressInterval}
+          onOpenSelfCheck={() => setSelfCheckOpen(true)}
         />
       )}
 

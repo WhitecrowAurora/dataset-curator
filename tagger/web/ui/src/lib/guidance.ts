@@ -1,6 +1,6 @@
-export function httpUrlError(value: string, label: string): string {
+export function httpUrlError(value: string, label: string, { required = true } = {}): string {
   const text = value.trim()
-  if (!text) return `请填写${label}。`
+  if (!text) return required ? `请填写${label}。` : ''
   try {
     const url = new URL(text)
     if (/\s/.test(text) || !['http:', 'https:'].includes(url.protocol) || !url.hostname) throw new Error()

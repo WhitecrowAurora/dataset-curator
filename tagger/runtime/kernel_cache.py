@@ -37,10 +37,15 @@ def environment(root=None, environ=None):
     seen, failures = set(), []
     for candidate in candidates:
         try:
-            path = candidate.resolve()
+            # Keep an ASCII junction supplied by the user in its original spelling.
+            path = Path(os.path.abspath(candidate)) if os.name == 'nt' else candidate.resolve()
             if path in seen:
                 continue
             seen.add(path)
+            if os.name == 'nt' and str(path).encode('mbcs', 'replace') != str(path).encode('utf8'):
+                # Triton's C++ getenv reads ANSI bytes but returns a UTF-8 string.
+                failures.append(f'{path}：当前 Windows 代码页不能向 Triton 传递此路径')
+                continue
             _writable(path)
         except OSError as exc:
             if exc.errno == errno.ENOSPC or getattr(exc, 'winerror', None) == 112:
@@ -49,7 +54,8 @@ def environment(root=None, environ=None):
             continue
         env['TRITON_CACHE_DIR'] = str(path)
         return env
-    raise RuntimeError('native 无法写入 Triton 编译缓存，请检查目录权限或安全软件：\n' + '\n'.join(failures))
+    raise RuntimeError('native 无法使用 Triton 编译缓存。请将 TRITON_CACHE_DIR 设为可写的纯英文路径：\n'
+                       + '\n'.join(failures))
 
 
 def configure():

@@ -93,54 +93,21 @@ class HairReviewService:
 
     def run_records(self, ids, should_stop=lambda: False, *, writeback_results=True):
         from ..runtime.inference_queue import INFERENCE_LOCK
-        with INFERENCE_LOCK, self.lock:
+        with INFERENCE_LOCK, self.lock, self.store.session():
             settings = self.settings.model_copy()
-            from ..inference.media_route import MediaRouter, normalize_media
+            from ..inference.media_route import MediaRouter
             router = MediaRouter(self.root / "models/media", self.store.root / "media-routes.sqlite")
             try:
                 # 先完成 PixAI，再分数据类型运行 VLM，避免逐图切换模型。
+                groups = {media: [] for media in ("anime", "photo", "unknown")}
                 for review_id in ids:
                     if should_stop():
                         return
                     record = self.store.get(review_id)
-                    if record["status"] not in ("pending", "failed"):
-                        continue
-                    record.update(status="pending", reason="等待模型复核")
-                    self.store.put(record)
-                    fields = record["request"]
-                    canonical = normalize_media(record["media"])
-                    if canonical == "unknown":
-                        try:
-                            raw = (self.store.root / "images" / f"{review_id}.png").read_bytes()
-                        except OSError as exc:
-                            record.update(status="failed", reason=f"复核图片不可读：{exc}")
-                            self.store.put(record)
-                            continue
-                        fields["media_route"] = router.resolve(raw, source_sha256=record["image_sha256"])
-                        canonical = fields["media_route"]["media"]
-                    record["media"] = fields["media"] = canonical
-                    self.store.put(record)
-                    if fields.get("pixai_scores") is not None:
-                        fields["baseline"] = pixai_baseline(fields["pixai_scores"], "existing_result")
-                        self.store.put(record)
-                    if fields.get("baseline") is None and fields.get("pixai_scores") is None and not fields.get("pixai_color") and fields.get("visible_hair") != "no":
-                        try:
-                            with Image.open(self.store.root / "images" / f"{review_id}.png") as source:
-                                image = source.convert("RGB")
-                            if record.get("crop"):
-                                image = image.crop(record["crop"])
-                            if self.runtime.before_start:
-                                self.runtime.before_start()
-                            started = time.perf_counter()
-                            fields["baseline"] = pixai_predict(image, self.root / "models")
-                            record["baseline_ms"] = round((time.perf_counter() - started) * 1000)
-                            record["status"] = "pending"
-                            self.store.put(record)
-                        except Exception as exc:
-                            record.update(status="failed", reason=f"PixAI 不可用：{exc}")
-                            self.store.put(record)
-                for media in ("anime", "photo", "unknown"):
-                    for review_id in ids:
+                    self._prepare(record, router)
+                    groups.get(record["media"], []).append(review_id)
+                for media, review_ids in groups.items():
+                    for review_id in review_ids:
                         if should_stop():
                             return
                         record = self.store.get(review_id)
@@ -159,6 +126,45 @@ class HairReviewService:
                     from .batch import writeback_many
                     with self.writeback_lock:
                         writeback_many({key: self.store.get(key) for key in ids}, self.store)
+
+    def _prepare(self, record, router):
+        from ..inference.media_route import normalize_media
+        if record["status"] not in ("pending", "failed"):
+            return
+        record.update(status="pending", reason="等待模型复核")
+        self.store.put(record)
+        fields = record["request"]
+        canonical = normalize_media(record["media"])
+        if canonical == "unknown":
+            try:
+                raw = (self.store.root / "images" / f"{record['id']}.png").read_bytes()
+            except OSError as exc:
+                record.update(status="failed", reason=f"复核图片不可读：{exc}")
+                self.store.put(record)
+                return
+            fields["media_route"] = router.resolve(raw, source_sha256=record["image_sha256"])
+            canonical = fields["media_route"]["media"]
+        record["media"] = fields["media"] = canonical
+        self.store.put(record)
+        if fields.get("pixai_scores") is not None:
+            fields["baseline"] = pixai_baseline(fields["pixai_scores"], "existing_result")
+            self.store.put(record)
+        if fields.get("baseline") is None and fields.get("pixai_scores") is None and not fields.get("pixai_color") and fields.get("visible_hair") != "no":
+            try:
+                with Image.open(self.store.root / "images" / f"{record['id']}.png") as source:
+                    image = source.convert("RGB")
+                if record.get("crop"):
+                    image = image.crop(record["crop"])
+                if self.runtime.before_start:
+                    self.runtime.before_start()
+                started = time.perf_counter()
+                fields["baseline"] = pixai_predict(image, self.root / "models")
+                record["baseline_ms"] = round((time.perf_counter() - started) * 1000)
+                record["status"] = "pending"
+                self.store.put(record)
+            except Exception as exc:
+                record.update(status="failed", reason=f"PixAI 不可用：{exc}")
+                self.store.put(record)
 
     def _run(self, record, settings=None):
         from .models import REPO, REVISION

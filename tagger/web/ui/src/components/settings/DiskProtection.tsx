@@ -39,7 +39,7 @@ export function DiskProtection() {
   }
 
   return (
-    <SectionPanel title="磁盘保护" description="保存在本机，调度中心与本地任务共用">
+    <SectionPanel title="磁盘保护">
       <div className="flex flex-wrap items-end gap-3">
         <label className="flex min-w-0 flex-1 flex-col gap-1">
           <span className="text-[11px] text-lx-muted">最低剩余空间（GB）</span>
@@ -55,8 +55,7 @@ export function DiskProtection() {
           disabled={!loaded || busy} onClick={() => void save()}>{busy ? '保存中…' : '保存磁盘设置'}</button>
       </div>
       <p className="mt-2 text-[11px] leading-relaxed text-lx-dim">
-        默认 30 GB／15%；任一项低于下限就停止开工。填 0 可关闭对应限制，大容量盘可只保留 GB 下限。
-        调度任务在加载模型前检查输出盘；本地任务开启「盘位预算」时，沿用预计产出量检查。
+        默认 30 GB / 15%，任一项低于下限即停止开工（填 0 关闭对应限制）。
       </p>
       {message && <p role="status" className="mt-2 text-[11px] text-lx-muted">{message}</p>}
     </SectionPanel>

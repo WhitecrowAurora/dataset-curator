@@ -26,6 +26,7 @@ import { ErrorBox } from '../components/ui/controls'
 import { OverviewFigure, OverviewFigureRow } from '../components/ui/OverviewFigures'
 import { ProgressBar } from '../components/ui/ProgressBar'
 import { InferenceProgress } from '../components/InferenceProgress'
+import { LiveDutySlider } from '../components/ui/LiveDutySlider'
 
 const STATUS: Record<string, { label: string; tone: StatusTone }> = {
   pending: { label: '排队中', tone: 'neutral' },
@@ -342,6 +343,7 @@ export function RunJob({
           )}
         </div>
 
+        {!finished && snap?.live_duty && <LiveDutySlider key={jobId} job={jobId} initial={snap.live_duty.requested} feedback={snap.live_duty} />}
         {snap?.spec.engine === 'vlm' && snap.spec.output_mode === 'both' && snap.output_progress && (
           <InferenceProgress outputs={snap.output_progress} finished={finished || packing} />
         )}

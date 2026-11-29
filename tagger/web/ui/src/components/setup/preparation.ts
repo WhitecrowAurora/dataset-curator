@@ -1,9 +1,10 @@
 import { api, type DepState, type ModelCatalog } from '../../lib/api'
 import type { SetupDraft } from '../../lib/setup'
-import { GGUF_TARGETS as targets } from '../../lib/nlEngines'
+import { GGUF_TARGETS as targets, TORII_MODEL } from '../../lib/nlEngines'
 
 export type PreparationProgress = { stage: string; percent: number; logs: string[] }
-export const preparationKey = (d: SetupDraft) => [d.mode, d.engine, d.model, d.backend, d.precision].join('|')
+export const preparationKey = (d: SetupDraft) =>
+  [d.mode, d.engine, d.model, d.backend, d.precision, d.nlDevice, d.installAcceleration].join('|')
 const usesGguf = (d: SetupDraft) => d.engine === 'llamacpp' || (d.engine === 'native' && d.precision in targets)
 const active = (status?: string) => status === 'queued' || status === 'running'
 const finished = (status?: string) => status === 'done' || status === 'ready'
@@ -11,13 +12,15 @@ const finished = (status?: string) => status === 'done' || status === 'ready'
 export function weightsReady(d: SetupDraft, catalog: ModelCatalog) {
   const tag = d.mode === 'nl' || d.backend === 'none' || catalog.tag.some((m) => m.backend === d.backend && m.ready)
   const m = catalog.vlm.find((m) => m.key === d.model)
-  const nl = d.mode === 'tag' || d.engine === 'existing' || (usesGguf(d)
-    ? m?.gguf_ready?.includes(d.precision) : d.precision === 'w4a16' ? m?.quantized : m?.raw_ready)
+  const nl = d.mode === 'tag' || d.engine === 'existing' || (d.model === TORII_MODEL
+    ? d.precision === 'q6' && catalog.torii?.ready : usesGguf(d)
+      ? m?.gguf_ready?.includes(d.precision) : d.precision === 'w4a16' ? m?.quantized : m?.raw_ready)
   return Boolean(tag && nl)
 }
 
 export async function prepareModels(d: SetupDraft, token: string, signal: AbortSignal,
-  report: (value: PreparationProgress) => void, onCatalog: (value: ModelCatalog) => void) {
+  report: (value: PreparationProgress) => void, onCatalog: (value: ModelCatalog) => void,
+  acceleration: 'native-triton' | 'torii-accel' | null, setBackground: (value: boolean) => void) {
   let percent = 0, stage = '准备开始', logs: string[] = []
   let cancelOwned: (() => Promise<unknown>) | undefined
   const check = () => { if (signal.aborted) throw new DOMException('已停止准备', 'AbortError') }
@@ -37,31 +40,38 @@ export async function prepareModels(d: SetupDraft, token: string, signal: AbortS
     signal.addEventListener('abort', stop, { once: true })
   })
   const refresh = async () => { check(); const c = await api.models(); check(); onCatalog(c); return c }
-  const waitDeps = async (initial: DepState, label: string) => {
+  const waitDeps = async (initial: DepState, label: string, required = true) => {
     let state = initial
     while (state.job?.status === 'running') {
       emit(label, 50, state.job.log); await pause(); state = await api.deps()
     }
     emit(label, 55, state.job?.log)
-    if (state.job?.status === 'failed' || state.job?.status === 'cancelled') throw new Error(`${label}失败，请查看控制台日志`)
+    if (required && (state.job?.status === 'failed' || state.job?.status === 'cancelled'))
+      throw new Error(`${label}失败，请查看控制台日志`)
     return state
   }
   try {
     emit('检查现有权重', 0, ['开始准备：下载模型 → 安装所需依赖 → 转换与量化 → 准备推理运行时'])
     let catalog = await refresh()
     const localNl = d.mode !== 'tag' && d.engine !== 'existing'
+    const torii = localNl && d.model === TORII_MODEL
+    const downloadState = (kind: string, key: string) =>
+      kind === 'review' ? catalog.torii?.download : kind === 'tag'
+        ? catalog.tag.find((m) => m.backend === key)?.download : catalog.vlm.find((m) => m.key === key)?.download
     const selected = catalog.vlm.find((m) => m.key === d.model)
     const nlReady = localNl && (usesGguf(d) ? selected?.gguf_ready?.includes(d.precision)
       : d.precision === 'w4a16' ? selected?.quantized : selected?.raw_ready)
     const downloads = [
-      ...(localNl && !nlReady && !selected?.raw_ready ? [{ kind: 'vlm', key: d.model }] : []),
+      ...(torii && !catalog.torii?.ready && !catalog.review?.find((m) => m.key === TORII_MODEL)?.ready
+        ? [{ kind: 'review', key: d.model }]
+        : localNl && !torii && !nlReady && !selected?.raw_ready ? [{ kind: 'vlm', key: d.model }] : []),
       ...(d.mode !== 'nl' && d.backend !== 'none' && !catalog.tag.some((m) => m.backend === d.backend && m.ready)
         ? [{ kind: 'tag', key: d.backend }] : []),
     ]
     for (let i = 0; i < downloads.length; i++) {
       const { kind, key } = downloads[i]
       check()
-      const prior = kind === 'tag' ? catalog.tag.find((m) => m.backend === key)?.download : catalog.vlm.find((m) => m.key === key)?.download
+      const prior = downloadState(kind, key)
       emit(`下载 ${key}`, i / downloads.length * 45, [`下载 ${key}`])
       let task = active(prior?.status) ? prior! : await api.startDownload(kind, key, undefined, token || undefined)
       if (!active(prior?.status)) cancelOwned = () => api.cancelDownload(kind, key)
@@ -69,7 +79,7 @@ export async function prepareModels(d: SetupDraft, token: string, signal: AbortS
         emit(`下载 ${key}`, (i + task.percent / 100) / downloads.length * 45,
           [task.current ? `${key}：${task.current}` : task.message].filter(Boolean))
         await pause(); catalog = await refresh()
-        const next = kind === 'tag' ? catalog.tag.find((m) => m.backend === key)?.download : catalog.vlm.find((m) => m.key === key)?.download
+        const next = downloadState(kind, key)
         if (!next) throw new Error(`${key} 的下载状态不可用，请重试`)
         task = next
       }
@@ -78,11 +88,14 @@ export async function prepareModels(d: SetupDraft, token: string, signal: AbortS
       emit(`下载 ${key} 完成`, (i + 1) / downloads.length * 45, [`${key} 下载完成`])
     }
     catalog = await refresh()
+    if (torii && !catalog.torii?.ready)
+      throw new Error('Torii 配置的路径缺少 Q6_K 权重或视觉编码器，请在模型管理中检查路径。')
     emit('检查运行依赖', 45, ['检查所选模型需要的依赖'])
+    setBackground(true)
     let deps = await api.deps()
-    if (deps.job?.status === 'running') deps = await waitDeps(deps, '等待当前依赖安装')
+    if (deps.job?.status === 'running') deps = await waitDeps(deps, '等待当前依赖任务', false)
     const m = catalog.vlm.find((v) => v.key === d.model)
-    const convert = localNl && usesGguf(d) && !m?.gguf_ready?.includes(d.precision)
+    const convert = localNl && !torii && usesGguf(d) && !m?.gguf_ready?.includes(d.precision)
     const quantize = localNl && !usesGguf(d) && d.precision === 'w4a16' && !m?.quantized
     const extras = [
       'core',
@@ -92,20 +105,49 @@ export async function prepareModels(d: SetupDraft, token: string, signal: AbortS
       ...(quantize ? ['quantize'] : []),
       'parquet',
     ]
-    for (const extra of extras) {
+    const groupFor = (extra: string) => deps.groups.find((g) => (g.extra ?? g.key) === extra)
+    const install = async (extra: string, optional = false) => {
       check()
-      const group = deps.groups.find((g) => (g.extra ?? g.key) === extra)
+      const group = groupFor(extra)
       if (!group) throw new Error(`找不到 ${extra} 依赖组`)
-      if (!group.items.some((v) => v.status === 'missing')) continue
-      if (group.blocked) throw new Error(`${group.title} 不支持当前平台`)
+      const supported = group.items.filter((v) => v.supported !== false)
+      if (!supported.length) throw new Error(`${group.title} 不支持当前平台`)
+      if (optional && supported.some((v) => v.status === 'mismatch'))
+        throw new Error('已装依赖的版本与加速组件不兼容')
+      const missing = supported.filter((v) => v.status === 'missing')
+      if (!missing.length && !group.needs_python_dev) return
       emit(`安装 ${group.title}`, 50, [`安装 ${group.title}`])
       if (group.extra) deps = await waitDeps(await api.depInstallExtra(group.extra), `安装 ${group.title}`)
-      else for (const item of group.items.filter((v) => v.status === 'missing')) {
+      else for (const item of missing) {
         check(); deps = await waitDeps(await api.depAction(item.name, 'install'), `安装 ${item.name}`)
       }
-      if (deps.groups.find((g) => (g.extra ?? g.key) === extra)?.items.some((v) => v.status === 'missing'))
+      if (groupFor(extra)?.items.some((v) => v.supported !== false && v.status === 'missing'))
         throw new Error(`${group.title} 仍缺少依赖，请查看安装日志`)
     }
+    for (const extra of extras) await install(extra)
+    let warning = ''
+    if (acceleration) {
+      try {
+        await install(acceleration, true)
+        emit('加速依赖已就绪', 55, ['所选模型的 CUDA 加速依赖已就绪'])
+      } catch (error) {
+        check()
+        warning = `可选加速未准备完成，可继续配置或重试。原因：${error instanceof Error ? error.message : String(error)}`
+        emit('继续准备基础运行环境', 55, [warning])
+      }
+    }
+    if (d.mode !== 'tag') {
+      emit('检查训练 tokenizer', 56)
+      let state = await api.trainingTokenizer()
+      if (!state.tokenizer.ready) {
+        emit('准备训练 tokenizer', 57, ['准备 Qwen3.5-0.8B tokenizer 文件'])
+        await api.prepareTrainingTokenizer()
+        check()
+        state = await api.trainingTokenizer()
+      }
+      if (!state.tokenizer.ready) throw new Error(state.tokenizer.error || '当前配置的训练 tokenizer 无法使用')
+    }
+    setBackground(false)
     emit('依赖已准备', 60, ['所需依赖已准备'])
     if (convert || quantize) {
       let task
@@ -150,6 +192,7 @@ export async function prepareModels(d: SetupDraft, token: string, signal: AbortS
     catalog = await refresh()
     if (!weightsReady(d, catalog)) throw new Error('所选权重尚未就绪，请查看日志后重试')
     emit('准备完成，可以进入下一步', 100, ['模型、所选精度和运行依赖已准备完成'])
+    return warning
   } catch (error) {
     if (signal.aborted && cancelOwned) await cancelOwned().catch(() => undefined)
     throw error

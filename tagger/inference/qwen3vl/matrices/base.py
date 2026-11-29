@@ -25,6 +25,11 @@ class TiledMatrix(nn.Module):
         return output.reshape(*x.shape[:-1], self.out_features)
 
     def rows(self, ids: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        # Decode uses fixed-size lookups. unique() synchronizes CUDA to obtain
+        # its output size and cannot participate in a captured token forward.
+        if ids.numel() <= 32 or (ids.ndim > 1 and ids.shape[-1] == 1):
+            rows = self.dequantize_rows(ids.reshape(-1), dtype)
+            return rows.reshape(*ids.shape, self.in_features)
         # Large prefills often contain hundreds of identical image tokens.
         unique, inverse = ids.reshape(-1).unique(return_inverse=True)
         rows = self.dequantize_rows(unique, dtype)

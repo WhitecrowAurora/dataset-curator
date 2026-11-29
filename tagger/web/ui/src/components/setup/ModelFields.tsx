@@ -2,7 +2,7 @@ import { CheckCircle2 } from 'lucide-react'
 import { ChoiceGrid } from '../ui/controls'
 import { Field } from './SetupFields'
 import { PRECISION_LABELS, setupFieldErrors, type SetupData, type SetupDraft } from '../../lib/setup'
-import { enginePrecisions } from '../../lib/nlEngines'
+import { TORII_MODEL, enginePrecisions } from '../../lib/nlEngines'
 
 export function ModelFields({ data, value: d, onChange }: {
   data: SetupData; value: SetupDraft; onChange: (value: SetupDraft) => void;
@@ -10,11 +10,20 @@ export function ModelFields({ data, value: d, onChange }: {
   const errors = setupFieldErrors(d, 2)
   const localNl = d.mode !== 'tag' && d.engine !== 'existing'
   const model = data.catalog.vlm.find((m) => m.key === d.model)
+  const torii = d.model === TORII_MODEL
+  const models = d.engine !== 'vllm' && data.catalog.torii
+    ? [...data.catalog.vlm, data.catalog.torii] : data.catalog.vlm
+  const precisions = torii ? ['q6'] : d.engine === 'native'
+    ? enginePrecisions(d.engine).filter((p) => p !== 'q5' || model?.gguf_ready?.includes(p))
+    : d.engine === 'vllm' ? enginePrecisions(d.engine)
+    : model?.gguf_ready?.includes('q8') ? ['f16', 'q4', 'q6', 'q8'] : ['f16', 'q4', 'q6']
   return <div className="space-y-5">
-    {localNl && <Field label="自然语言权重" error={errors.model} hint="选择后点击开始，助手会下载缺少的原始权重并准备所选精度。">
+    {localNl && <Field label="自然语言权重" error={errors.model}>
       <div role="radiogroup" aria-label="自然语言权重" aria-invalid={Boolean(errors.model)} className="grid gap-2 sm:grid-cols-2">
-        {data.catalog.vlm.map((m) => <button key={m.key} type="button" role="radio" aria-checked={d.model === m.key}
-          onClick={() => onChange({ ...d, model: m.key })}
+        {models.map((m) => <button key={m.key} type="button" role="radio" aria-checked={d.model === m.key}
+          onClick={() => onChange({ ...d, model: m.key, precision: m.key === TORII_MODEL ? 'q6' : d.precision,
+            backend: m.key === TORII_MODEL && d.mode === 'both' && d.backend === 'none'
+              ? data.catalog.tag.find((tag) => tag.backend === 'pixai')?.backend ?? data.catalog.tag[0]?.backend ?? 'none' : d.backend })}
           className={`min-w-0 rounded-lx-sm border p-3 text-left ${d.model === m.key
             ? 'border-lx-accent bg-lx-accent-subtle' : 'border-lx bg-lx-surface-raised hover:border-lx-accent/50'}`}>
           <span className="flex items-center gap-2 text-sm text-lx"><span className="min-w-0 flex-1 break-all">{m.key}</span>
@@ -23,17 +32,16 @@ export function ModelFields({ data, value: d, onChange }: {
       </div>
     </Field>}
     {d.mode !== 'nl' && <Field label="TAG 模型" error={errors.backend}>
-      <ChoiceGrid options={[...data.catalog.tag.map((m) => m.backend), ...(d.mode === 'both' ? ['none'] : [])]}
+      <ChoiceGrid options={[...data.catalog.tag.map((m) => m.backend), ...(d.mode === 'both' && !(localNl && torii) ? ['none'] : [])]}
         value={d.backend} ariaLabel="TAG 模型" onChange={(backend) => onChange({ ...d, backend })}
         renderLabel={(v) => v === 'none' ? 'NL' : v === 'pixai' ? 'PixAI' : v} />
     </Field>}
-    {localNl && <Field label="自然语言权重量化" hint={model?.note || 'Q6_K 为默认档，保留模型能力并减少显存占用。'}>
-      <ChoiceGrid options={d.engine === 'native' ? enginePrecisions(d.engine) : d.engine === 'vllm' ? ['bf16', 'fp8', 'w4a16']
-        : model?.gguf_ready?.includes('q8') ? ['f16', 'q4', 'q6', 'q8'] : ['f16', 'q4', 'q6']}
+    {localNl && <Field label="自然语言权重量化" hint={(torii ? data.catalog.torii?.note : model?.note) || undefined}>
+      <ChoiceGrid options={precisions}
         value={d.precision} ariaLabel="自然语言权重量化" onChange={(precision) => onChange({ ...d, precision })}
         className="grid-cols-2" renderLabel={(v) => PRECISION_LABELS[v] ?? v} />
     </Field>}
-    {d.mode !== 'nl' && d.backend !== 'none' && <Field label="TAG 计算精度" hint="BF16 直接加载原始模型，无需量化。">
+    {d.mode !== 'nl' && d.backend !== 'none' && <Field label="TAG 计算精度">
       <ChoiceGrid options={['bf16', 'tf32', 'fp32', 'fp16']} value={d.tagPrecision} ariaLabel="TAG 计算精度"
         onChange={(tagPrecision) => onChange({ ...d, tagPrecision })} className="grid-cols-4" renderLabel={(v) => v.toUpperCase()} />
     </Field>}

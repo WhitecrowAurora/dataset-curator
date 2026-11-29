@@ -10,6 +10,7 @@ import zipfile
 from pathlib import Path
 
 from ..runtime.model_cache import MODELS
+from ..storage.collections import SpillMap
 
 REPO = "deepghs/anime_real_cls"
 REVISION = "097a6c1e9e62866a435810c883a45a7cb2c7077d"
@@ -32,11 +33,15 @@ class MediaRouter:
         state.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(state)
         self.db.execute("CREATE TABLE IF NOT EXISTS routes (digest TEXT PRIMARY KEY, result TEXT)")
+        self.selections = SpillMap()
         self.warned = False
         self.unavailable = ""
 
     def close(self):
-        self.db.close()
+        try:
+            self.db.close()
+        finally:
+            self.selections.close()
 
     def predict(self, image):
         import numpy as np
@@ -97,15 +102,34 @@ class MediaRouter:
         self.db.commit()
         return result
 
+    @staticmethod
+    def _selection_key(task):
+        source = Path(task.shard)
+        try:
+            stat = source.stat()
+            path = str(source.absolute())
+        except OSError:
+            return None
+        return (path, task.file, task.source_revision, stat.st_dev, stat.st_ino,
+                stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
     def select(self, kind, task, data, reader):
         explicit = normalize_media(task.media)
-        if explicit == "unknown" and data is None:
-            try:
-                data = reader.read(task.shard, task.file)
-            except (OSError, KeyError, RuntimeError, tarfile.TarError, zipfile.BadZipFile):
-                return kind == "qwen", task, data
-        result = self.resolve(data, task.media) if explicit == "unknown" else {
-            "media": explicit, "source": "dataset", "original": task.media}
+        if explicit == "unknown":
+            # 两个描述阶段共用小型分类索引，不保留整图；源包变化后重新判定。
+            key = self._selection_key(task) if data is None else None
+            result = self.selections.get(key) if key is not None else None
+            if result is None:
+                if data is None:
+                    try:
+                        data = reader.read(task.shard, task.file)
+                    except (OSError, KeyError, RuntimeError, tarfile.TarError, zipfile.BadZipFile):
+                        return kind == "qwen", task, data
+                result = self.resolve(data, task.media)
+                if key is not None and result.get("source") != "fallback":
+                    self.selections[key] = result
+        else:
+            result = {"media": explicit, "source": "dataset", "original": task.media}
         from dataclasses import replace
         task = replace(task, media=result["media"], media_route=result)
         return ("torii" if result["media"] == "anime" else "qwen") == kind, task, data

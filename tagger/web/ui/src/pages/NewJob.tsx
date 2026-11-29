@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ConcurrencyControl } from '../components/ui/ConcurrencyControl'
+import { HardwareGuardControls } from '../components/ui/HardwareGuardControls'
 import {
   Boxes,
   Cloud,
@@ -50,7 +50,7 @@ import { HairSettingsPanel } from '../components/conflicts/HairSettingsPanel'
 import { ChoiceGrid, ChoiceMulti, ErrorBox, ToggleRow } from '../components/ui/controls'
 import { FieldNotice } from '../components/ui/FieldNotice'
 import { failureAdvice, httpUrlError } from '../lib/guidance'
-import { enginePrecisions, GGUF_TARGETS } from '../lib/nlEngines'
+import { enginePrecisions, GGUF_TARGETS, TORII_MODEL } from '../lib/nlEngines'
 import { useFolderPicker } from '../components/FolderPicker'
 import { LlamaSetup } from '../components/LlamaSetup'
 import { MultiGpuPanel } from '../components/MultiGpuPanel'
@@ -210,73 +210,6 @@ const ARTIFACT_LABELS: Record<(typeof ARTIFACT_FORMATS)[number], string> = {
  */
 const VLM_PROVIDERS = ['local', 'openai', 'anthropic'] as const
 type VlmProvider = (typeof VLM_PROVIDERS)[number]
-
-/**
- * 硬件保护的一个数字阈值。范围与后端 `jobs.GUARD_KNOBS` 一一对应。
- *
- * 内部留一份 draft 是刻意的：受控数字框每敲一个键就 clamp，会把"82"敲成
- * "8" 的瞬间改成下限 40，用户看到的是输入框自己跳数；所以编辑期只存字符串，
- * 失焦/回车才提交并夹到区间里。
- */
-function GuardKnob({
-  label,
-  hint,
-  suffix,
-  value,
-  min,
-  max,
-  step,
-  onChange,
-}: {
-  label: string
-  hint?: string
-  suffix?: string
-  value: number
-  min: number
-  max: number
-  step: number
-  onChange: (v: number) => void
-}) {
-  const [draft, setDraft] = useState(String(value))
-  useEffect(() => setDraft(String(value)), [value])
-
-  const commit = (raw: string) => {
-    const n = Number(raw)
-    if (raw.trim() === '' || !Number.isFinite(n)) {
-      setDraft(String(value))
-      return
-    }
-    const clamped = Math.min(max, Math.max(min, n))
-    setDraft(String(clamped))
-    if (clamped !== value) onChange(clamped)
-  }
-
-  return (
-    <label className="flex flex-col gap-1">
-      <span className="flex items-center justify-between gap-2 text-[11px] text-lx-secondary">
-        <span className="truncate">{label}</span>
-        <span className="flex shrink-0 items-baseline gap-1">
-          <input
-            type="number"
-            className="lx-input w-20 px-1.5 py-1 text-right font-mono text-[11px] tabular-nums"
-            min={min}
-            max={max}
-            step={step}
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            onBlur={(e) => commit(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') commit((e.target as HTMLInputElement).value)
-            }}
-            aria-label={label}
-          />
-          {suffix && <span className="text-[10px] text-lx-dim">{suffix}</span>}
-        </span>
-      </span>
-      {hint && <span className="text-[10px] leading-snug text-lx-dim">{hint}</span>}
-    </label>
-  )
-}
 
 /**
  * 从后端的缺权重报错里挑出"人该看的那句"。
@@ -480,11 +413,14 @@ export function NewJob({
   // 只在"当前值非法"时动手，所以可以安全地把 vllmPrecision 也放进依赖：
   // 恢复旧存档/旧方案带进来的非法组合，靠这一条也能纠回来。
   useEffect(() => {
-    const allowed = enginePrecisions(vllmEngine)
-    if (!allowed.includes(vllmPrecision)) {
+    if (vllmModelKey === TORII_MODEL && vllmEngine === 'vllm') {
+      setVllmModelKey('')
+    } else if (vllmModelKey === TORII_MODEL) {
+      if (vllmPrecision !== 'q6') setVllmPrecision('q6')
+    } else if (!enginePrecisions(vllmEngine).includes(vllmPrecision)) {
       setVllmPrecision(ENGINE_DEFAULT_PRECISION[vllmEngine] ?? 'f16')
     }
-  }, [vllmEngine, vllmPrecision])
+  }, [vllmEngine, vllmModelKey, vllmPrecision])
   // 换模型/换引擎之后，"这一档还没压出来"的提示会指错对象，直接清掉。
   useEffect(() => {
     setBlockedPrecision('')
@@ -611,14 +547,16 @@ export function NewJob({
   // 硬件保护的阈值。初值来自 /api/defaults（= tiers.yaml 的 limits 段），
   // 只放 guard 真认的那几项；磁盘两项归「盘位预算」，闭环的 kp/ki 留在配置里。
   const [guardPolicy, setGuardPolicy] = useState<Record<string, number>>({})
-  const setKnob = (key: string, value: number) =>
-    setGuardPolicy((prev) => ({ ...prev, [key]: value }))
+  const [touched, setTouched] = useState<Set<string>>(new Set())
+  const touch = (k: string) =>
+    setTouched((prev) => (prev.has(k) ? prev : new Set(prev).add(k)))
 
   // ---- 命名
   const [artist, setArtist] = useState(true)
   const [artistDepth, setArtistDepth] = useState(0)
   const [artistInject, setArtistInject] = useState(true)
   const [artistInjectTags, setArtistInjectTags] = useState(true)
+  const [artistForce, setArtistForce] = useState(false)
   // VLM 路径的画师名来自数据本身（parquet 的 artist 列 / 分片目录名），
   // 不是从素材路径反推，所以单独一套开关。
   // 默认开：配置里 artist.enabled 已改为 true，画师是这批数据最贵的标注，
@@ -668,6 +606,7 @@ export function NewJob({
     artistDepth,
     artistInject,
     artistInjectTags,
+    artistForce,
     vlmArtist,
     vlmArtistInject,
     vlmArtistInjectTags,
@@ -800,7 +739,8 @@ export function NewJob({
 
   // tiers.yaml 的 models 段就是可选权重的唯一真相源：页面不写死名字，
   // 配置里加一个（比如换成本地量化版）下拉里就多一项。
-  const vllmModels = defaults?.vllm_models ?? []
+  const vllmModels = useMemo(() => (defaults?.vllm_models ?? [])
+    .filter((model) => vllmEngine !== 'vllm' || model.key !== TORII_MODEL), [defaults?.vllm_models, vllmEngine])
   const vllmTiers = defaults?.vllm_tiers ?? []
 
   // 默认停在 8B 破限版：4B 只是"能跑"，出 NL 的质量差距在长尾 tag 上很明显。
@@ -1352,6 +1292,8 @@ export function NewJob({
     setVllmBusy(true)
     setVllmError(null)
     try {
+      const servedName = vllmModelKey === TORII_MODEL ? TORII_MODEL
+        : vlmModel.trim() === TORII_MODEL ? 'tagger' : vlmModel.trim()
       const s = await api.vllmStart(vllmPort, 900, {
         engine: vllmEngine,
         // 空/0 不传 = 用分档表；显式传 0 会被后端当成非法值
@@ -1359,7 +1301,7 @@ export function NewJob({
         tier: vllmTier === 'custom' ? undefined : vllmTier || undefined,
         precision: vllmPrecision,
         // 服务端路由名必须与任务表单里的「模型名」一致，否则请求报"模型不存在"
-        served_name: vlmModel.trim() || undefined,
+        served_name: servedName || undefined,
         max_model_len: vllmMaxLen || undefined,
         // 批调度三项只对 vLLM 生效：llama-server 没有 --max-num-seqs /
         // --max-num-batched-tokens / --gpu-memory-utilization。传过去后端
@@ -1378,6 +1320,7 @@ export function NewJob({
         device: vllmDevice,
       })
       setVllm(s)
+      if (servedName) setVlmModel(servedName)
       setVlmUrl(s.url)
       setSetupInferenceSource('local')
     } catch (err) {
@@ -1698,6 +1641,7 @@ export function NewJob({
     // ---- 命名：spec 里本地与 VLM 共用 artist / artist_inject 两个键，
     // 所以按引擎分流，别把 VLM 的开关灌到本地那组上。
     putS('artist_table', setArtistTable)      // 两个引擎共用一个键
+    setArtistForce(s.artist_force === true)
     if (engine === 'vlm') {
       putB('artist', setVlmArtist)
       putB('artist_inject', setVlmArtistInject)
@@ -1880,6 +1824,7 @@ export function NewJob({
     putN('artistDepth', setArtistDepth)
     putB('artistInject', setArtistInject)
     putB('artistInjectTags', setArtistInjectTags)
+    setArtistForce(f.artistForce === true)
     putS('artistTable', setArtistTable)
     putB('vlmArtist', setVlmArtist)
     putB('vlmArtistInject', setVlmArtistInject)
@@ -1964,6 +1909,7 @@ export function NewJob({
           .map(([k, v]) => [k, Number(v)]),
       )
       const shared = {
+        artist_force: artistForce && (isVlm ? vlmArtist : artist),
         // 发"页面上显示的那个"而不是原始输入框：留空时后端自己按输入推导，
         // 而推导出来的名字与预览栏写的不一定一致（HF 那条路它落 work/out）。
         // 产物目录是"预览说写到哪就写到哪"的一部分，别让两处各算一套。
@@ -2152,7 +2098,6 @@ export function NewJob({
       ? '内置（按参数生成）'
       : promptParts.map(promptPartLabel).join(' + ')
 
-  const gpus = health?.gpus ?? []
   const total = preview?.total ?? 0
   // 实测（4070 Ti SUPER / bf16 / batch=4）：800 张 32s 跑完，端到端约 40ms/张。
   const estimateS = !isVlm && preview ? Math.max(1, Math.round((total * 40) / 1000)) : null
@@ -2283,14 +2228,18 @@ export function NewJob({
                 <>
                   <SettingRow
                     label="HF 团队仓库"
-                    notice={!hfRepo.trim() ? '请填写要读取的 HF 仓库，格式为 org/name。' : ''}
+                    notice={touched.has('hfRepo') && !hfRepo.trim() ? '请填写要读取的 HF 仓库，格式为 org/name。' : ''}
                     icon={<Cloud size={14} />}
                   >
                     <div className="flex gap-2">
                       <input
                         className="lx-input font-mono text-xs"
                         value={hfRepo}
-                        onChange={(e) => setHfRepo(e.target.value)}
+                        onChange={(e) => {
+                          touch('hfRepo')
+                          setHfRepo(e.target.value)
+                        }}
+                        onBlur={() => touch('hfRepo')}
                         placeholder="my-team/image-shards"
                         spellCheck={false}
                       />
@@ -2544,14 +2493,18 @@ export function NewJob({
                 <>
                   <SettingRow
                     label="本地分片"
-                    notice={!hfRepo.trim() && !inputDir.trim() ? '请选择本地分片文件或存放分片的目录。' : ''}
+                    notice={touched.has('inputDir') && !hfRepo.trim() && !inputDir.trim() ? '请选择本地分片文件或存放分片的目录。' : ''}
                     icon={<HardDrive size={14} />}
                   >
                     <div className="flex gap-2">
                       <input
                         className="lx-input"
                         value={inputDir}
-                        onChange={(e) => setInputDir(e.target.value)}
+                        onChange={(e) => {
+                          touch('inputDir')
+                          setInputDir(e.target.value)
+                        }}
+                        onBlur={() => touch('inputDir')}
                         placeholder="D:\shards\pack-00000.parquet"
                         spellCheck={false}
                       />
@@ -2587,7 +2540,7 @@ export function NewJob({
               {!isVlm && (
                 <SettingRow
                   label="输入路径"
-                  notice={!inputDir.trim() ? '请选择素材目录或素材包。' : ''}
+                  notice={touched.has('inputDir') && !inputDir.trim() ? '请选择素材目录或素材包。' : ''}
                   required
                   description={
                     scan
@@ -2602,7 +2555,11 @@ export function NewJob({
                     <input
                       className="lx-input"
                       value={inputDir}
-                      onChange={(e) => setInputDir(e.target.value)}
+                      onChange={(e) => {
+                        touch('inputDir')
+                        setInputDir(e.target.value)
+                      }}
+                      onBlur={() => touch('inputDir')}
                       placeholder="D:\datasets\my-images 或 D:\datasets\shard-0001.tar"
                       spellCheck={false}
                     />
@@ -2681,12 +2638,9 @@ export function NewJob({
               {nlByMedia && hairMedia !== 'photo' && <p className="text-xs text-lx-muted">Torii 模式下自定义提示词与中文比例不生效。</p>}
             </SectionPanel>}
           </>) },
-          { id: 'models', title: '模型与规则', content: (<>
-            {isVlm && nlByMedia && <HairSettingsPanel captionMedia={hairMedia} />}
-            {isVlm && nlByMedia && hairMedia !== 'photo' && <SettingRow label="Torii 并发"
-              help="native 支持 1~256，llama.cpp 固定 1 槽">
-              <ConcurrencyControl value={concurrency} onChange={setConcurrency} />
-            </SettingRow>}
+          { id: 'models', title: '模型与提示词', content: (<>
+            {isVlm && nlByMedia && <HairSettingsPanel captionMedia={hairMedia}
+              concurrency={{ value: concurrency, onChange: setConcurrency }} />}
             {hasTag && (
               <SectionPanel
                 title="Tag 模型"
@@ -3221,7 +3175,7 @@ export function NewJob({
                   }
                 >
                   <ChoiceGrid
-                    options={enginePrecisions(vllmEngine)}
+                    options={pickedKey === TORII_MODEL ? ['q6'] : enginePrecisions(vllmEngine)}
                     value={vllmPrecision}
                     onChange={choosePrecision}
                     className="grid-cols-3"
@@ -3502,7 +3456,7 @@ export function NewJob({
                   <>
                     <SettingRow
                       label="API 地址"
-                      notice={httpUrlError(apiBase, 'API 地址')}
+                      notice={httpUrlError(apiBase, 'API 地址', { required: touched.has('apiBase') })}
                       required={isApiMode}
                     >
                       <div className="flex gap-2">
@@ -3510,9 +3464,11 @@ export function NewJob({
                           className="lx-input font-mono text-xs"
                           value={apiBase}
                           onChange={(e) => {
+                            touch('apiBase')
                             setApiBase(e.target.value)
                             setApiProbe(null)
                           }}
+                          onBlur={() => touch('apiBase')}
                           placeholder={providerBase(vlmProvider)}
                           spellCheck={false}
                         />
@@ -3580,16 +3536,18 @@ export function NewJob({
                   <>
                 <SettingRow
                   label="服务地址"
-                  notice={httpUrlError(vlmUrl, '推理服务地址')}
+                  notice={httpUrlError(vlmUrl, '推理服务地址', { required: touched.has('vlmUrl') })}
                 >
                   <div className="flex gap-2">
                     <input
                       className="lx-input font-mono text-xs"
                       value={vlmUrl}
                       onChange={(e) => {
+                        touch('vlmUrl')
                         setVlmUrl(e.target.value)
                         setProbe(null)
                       }}
+                      onBlur={() => touch('vlmUrl')}
                       placeholder="http://127.0.0.1:8000"
                       spellCheck={false}
                     />
@@ -3635,7 +3593,7 @@ export function NewJob({
 
                 <SettingRow
                   label="模型名"
-                  notice={isApiMode && !vlmModel.trim() ? '请填写 API 提供的模型 ID。' : ''}
+                  notice={isApiMode && touched.has('vlmModel') && !vlmModel.trim() ? '请填写 API 提供的模型 ID。' : ''}
                   required={isApiMode}
                   help={isApiMode ? undefined : '对应 --served-model-name'}
                 >
@@ -3643,9 +3601,11 @@ export function NewJob({
                     className="lx-input font-mono text-xs"
                     value={vlmModel}
                     onChange={(e) => {
+                      touch('vlmModel')
                       setVlmModel(e.target.value)
                       setApiProbe(null)
                     }}
+                    onBlur={() => touch('vlmModel')}
                     placeholder={isApiMode ? '模型 ID（如 gpt-4o）' : 'tagger'}
                     list={isApiMode ? 'vlm-api-model-hints' : undefined}
                     spellCheck={false}
@@ -3925,6 +3885,14 @@ export function NewJob({
                     </div>
                   </SettingRow>
                 </div>
+              </SectionPanel>
+            )}
+          </>) },
+          ...(isVlm && !nlByMedia ? [{
+            id: 'quality',
+            title: '采样与质检',
+            content: (
+              <SectionPanel title="采样与质检">
                 <AdvancedSettings title="高级：采样参数">
                   <SettingRow label="温度" help="打标建议 ≤0.3">
                     <div className="flex items-center gap-3">
@@ -4294,8 +4262,8 @@ export function NewJob({
                   )}
                 </AdvancedSettings>
               </SectionPanel>
-            )}
-          </>) },
+            ),
+          }] : []),
           { id: 'output', title: '输出与回传', content: (<>
             <SectionPanel title="保存位置">
               <SettingRow
@@ -4422,6 +4390,11 @@ export function NewJob({
                         label="@画师 置于 TAG 最前"
                       />
                     </SettingRow>
+                    <SettingRow label="画师冲突">
+                      <ToggleRow checked={artistForce} onChange={setArtistForce}
+                        disabled={!vlmArtistInject && !vlmArtistInjectTags}
+                        label="自动强制注入画师" hint="有画师表记录时，替换已启用分项中的模型画师前缀。" />
+                    </SettingRow>
                   </>
                 )}
 
@@ -4528,6 +4501,12 @@ export function NewJob({
                     disabled={!artist}
                     label="@画师 置于 TAG 最前"
                   />
+                </SettingRow>
+
+                <SettingRow label="画师冲突">
+                  <ToggleRow checked={artist && artistForce} onChange={setArtistForce}
+                    disabled={!artist || (!artistInject && !artistInjectTags)}
+                    label="自动强制注入画师" hint="有画师表记录时，替换已启用分项中的模型画师前缀。" />
                 </SettingRow>
 
                 <SettingRow label="序号宽度" help="总量上十亿建议用 10 位">
@@ -4740,12 +4719,14 @@ export function NewJob({
               </SectionPanel>
             )}
             <SectionPanel title="运行保护">
-              <SettingRow
-                label="硬件保护"
-                icon={guard ? <Cpu size={14} /> : <CloudOff size={14} />}
-              >
-                <ToggleRow checked={guard} onChange={setGuard} label="按占空比与温度限流" />
-              </SettingRow>
+              <HardwareGuardControls
+                guard={guard}
+                onGuard={setGuard}
+                guardPolicy={guardPolicy}
+                onPolicy={setGuardPolicy}
+                defaultsGuard={defaults?.guard}
+                policyTitle="阈值（仅本次任务）"
+              />
 
               {!isVlm && (
                 <SettingRow
@@ -4756,158 +4737,6 @@ export function NewJob({
                   <ToggleRow checked={checkSpace} onChange={setCheckSpace} label="开跑前检查磁盘" />
                 </SettingRow>
               )}
-
-              {guard && (
-                <div className="border-b border-lx py-3.5 last:border-b-0">
-                  <div className="mb-2.5 flex items-center justify-between gap-3">
-                    <span className="text-xs font-medium text-lx-secondary">
-                      阈值（仅本次任务）
-                    </span>
-                    <button
-                      type="button"
-                      className="lx-btn-ghost px-2 py-1 text-[11px]"
-                      disabled={!defaults?.guard}
-                      onClick={() => setGuardPolicy({ ...(defaults?.guard ?? {}) })}
-                    >
-                      恢复默认
-                    </button>
-                  </div>
-
-                  <label className="mb-3 flex flex-col gap-1.5">
-                    <span className="flex items-baseline justify-between gap-2 text-[11px] text-lx-secondary">
-                      <span>占空比</span>
-                      <span className="font-mono tabular-nums text-lx">
-                        {guardPolicy.duty_cycle != null ? guardPolicy.duty_cycle.toFixed(2) : '—'}
-                        <span className="ml-1 text-[10px] text-lx-dim">
-                          {guardPolicy.duty_cycle != null
-                            ? `（空闲 ${Math.round((1 - guardPolicy.duty_cycle) * 100)}%）`
-                            : ''}
-                        </span>
-                      </span>
-                    </span>
-                    <input
-                      type="range"
-                      className="lx-slider"
-                      min={0.2}
-                      max={1}
-                      step={0.05}
-                      value={guardPolicy.duty_cycle ?? 0.7}
-                      onChange={(e) => setKnob('duty_cycle', Number(e.target.value))}
-                      aria-label="占空比"
-                    />
-                  </label>
-
-                  <div className="grid gap-x-6 gap-y-2.5 sm:grid-cols-2">
-                    <GuardKnob
-                      label="温度闭环目标"
-                      suffix="°C"
-                      min={0}
-                      max={95}
-                      step={1}
-                      value={guardPolicy.target_temp_c ?? 0}
-                      onChange={(v) => setKnob('target_temp_c', v)}
-                      hint="0 = 关闭闭环"
-                    />
-                    <GuardKnob
-                      label="警告温度"
-                      suffix="°C"
-                      min={30}
-                      max={100}
-                      step={1}
-                      value={guardPolicy.temp_warn_c ?? 72}
-                      onChange={(v) => setKnob('temp_warn_c', v)}
-                    />
-                    <GuardKnob
-                      label="熔断温度"
-                      suffix="°C"
-                      min={40}
-                      max={110}
-                      step={1}
-                      value={guardPolicy.temp_cutoff_c ?? 82}
-                      onChange={(v) => setKnob('temp_cutoff_c', v)}
-                    />
-                    <GuardKnob
-                      label="恢复温度"
-                      suffix="°C"
-                      min={30}
-                      max={105}
-                      step={1}
-                      value={guardPolicy.temp_resume_c ?? 70}
-                      onChange={(v) => setKnob('temp_resume_c', v)}
-                      hint="需低于熔断温度"
-                    />
-                    <GuardKnob
-                      label="连续运行"
-                      suffix="分钟"
-                      min={0}
-                      max={1440}
-                      step={10}
-                      value={guardPolicy.continuous_minutes ?? 0}
-                      onChange={(v) => setKnob('continuous_minutes', v)}
-                      hint="0 = 不限"
-                    />
-                    <GuardKnob
-                      label="单次休息"
-                      suffix="分钟"
-                      min={0}
-                      max={240}
-                      step={1}
-                      value={guardPolicy.rest_minutes ?? 5}
-                      onChange={(v) => setKnob('rest_minutes', v)}
-                    />
-                  </div>
-
-                  <details className="mt-3 border-t border-lx pt-3">
-                    <summary className="cursor-pointer select-none text-[11px] uppercase tracking-wide text-lx-muted hover:text-lx-secondary">
-                      闭环 PID 细调
-                    </summary>
-                    <div className="mt-2.5 grid gap-x-6 gap-y-2.5 sm:grid-cols-2">
-                      <GuardKnob
-                        label="比例 kp"
-                        min={0}
-                        max={1}
-                        step={0.01}
-                        value={guardPolicy.kp ?? 0.04}
-                        onChange={(v) => setKnob('kp', v)}
-                      />
-                      <GuardKnob
-                        label="积分 ki"
-                        min={0}
-                        max={0.5}
-                        step={0.001}
-                        value={guardPolicy.ki ?? 0.004}
-                        onChange={(v) => setKnob('ki', v)}
-                      />
-                      <GuardKnob
-                        label="死区"
-                        suffix="°C"
-                        min={0.5}
-                        max={10}
-                        step={0.5}
-                        value={guardPolicy.temp_deadband_c ?? 2}
-                        onChange={(v) => setKnob('temp_deadband_c', v)}
-                      />
-                      <GuardKnob
-                        label="最低占空比"
-                        min={0.02}
-                        max={1}
-                        step={0.02}
-                        value={guardPolicy.min_duty ?? 0.2}
-                        onChange={(v) => setKnob('min_duty', v)}
-                      />
-                      <GuardKnob
-                        label="单次让步上限"
-                        suffix="秒"
-                        min={1}
-                        max={120}
-                        step={1}
-                        value={guardPolicy.max_sleep_s ?? 30}
-                        onChange={(v) => setKnob('max_sleep_s', v)}
-                      />
-                    </div>
-                  </details>
-                </div>
-              )}
             </SectionPanel>
           </>) },
         ]} />
@@ -4915,42 +4744,6 @@ export function NewJob({
         {/* 右栏跟滚：左栏按任务分类切换，页顶的「开始打标」
             早就滚出视野了。sticky 之后，机器/产出/产物/提交一直在手边。 */}
         <aside className="flex min-w-0 flex-col gap-3.5 lg:sticky lg:top-3.5 lg:max-h-[calc(100vh-2rem)] lg:self-start lg:overflow-y-auto">
-          <SectionPanel
-            title="系统"
-            trailing={
-              <StatusChip tone={gpus.length ? 'success' : 'warning'}>
-                {gpus.length ? `${gpus.length} 张卡` : '无显卡'}
-              </StatusChip>
-            }
-          >
-            <dl className="space-y-2.5 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <dt className="text-lx-muted">平台</dt>
-                <dd className="truncate text-right text-lx-secondary">{health?.platform ?? '—'}</dd>
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <dt className="text-lx-muted">Python</dt>
-                <dd className="font-mono text-lx-secondary">{health?.python ?? '—'}</dd>
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <dt className="flex items-center gap-1 text-lx-muted">
-                  <Cpu size={12} /> 显卡
-                </dt>
-                <dd className="truncate text-right text-[11px] text-lx-secondary">
-                  {gpus.length ? (gpus[0].match(/NVIDIA\s+([^,]+?)\s{2,}/)?.[1] ?? `${gpus.length} 张`) : '未检测到'}
-                </dd>
-              </div>
-              {gpus.map((g) => (
-                <div
-                  key={g}
-                  className="lx-sheet-inset px-2.5 py-1.5 font-mono text-[10px] leading-relaxed text-lx-muted"
-                >
-                  {g}
-                </div>
-              ))}
-            </dl>
-          </SectionPanel>
-
           <SectionPanel
             title="任务概览"
             trailing={

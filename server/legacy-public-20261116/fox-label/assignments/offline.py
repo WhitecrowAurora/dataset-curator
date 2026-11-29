@@ -78,6 +78,8 @@ def create(store, dispatch, contracts, body, actor, *, dispatch_plan=None, onlin
         try:
             with dispatch._Tx(c):
                 ws=dispatch.ws_get(c,body.get("ws_id"))
+                from scheduling.repository_settings import configurations
+                repository_configs = configurations(c)
                 allocated = {}
                 if dispatch_plan is not None:
                     from .plans import selected, rows, outstanding_offline
@@ -159,6 +161,12 @@ def create(store, dispatch, contracts, body, actor, *, dispatch_plan=None, onlin
                             raise ValueError('同一分片的 TAG／NL 配置不同，请分别应用对应设备分派')
                         task_config['mode'] = 'both' if len(requested)==2 else requested[0]
                         entry['config'] = contracts.config(task_config)
+                    from .preassignment import mismatch
+                    for part in requested:
+                        different = mismatch({}, entry.get('config', cfg), part,
+                                             requirements=repository_configs.get(repo))
+                        if different:
+                            raise ValueError(f'离线配置不符合仓库 {repo} 的 {part.upper()} 要求：{different}；请调整配置或重新导出分派清单')
                     entry["missing_parts"]=[part for part in entry["missing_parts"] if part in requested]
                     if not entry["missing_parts"]:raise dispatch.LeaseError("所选模式不能处理分包缺项")
                     leases.append(entry)

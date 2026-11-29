@@ -2,6 +2,7 @@
 import hashlib
 import json
 
+from ..inference.failure_ledger import row_parts
 from .payload import payload_done
 
 PARTS = ("tag", "nl")
@@ -22,7 +23,7 @@ def _reason(row, part):
         reason = str(value.get("reason") or "").strip()
         return (value["status"], reason) if reason else ("missing", "")
     excluded = row.get("excluded")
-    if isinstance(excluded, dict):
+    if isinstance(excluded, dict) and part in row_parts(excluded):
         reason = str(excluded.get("reason") or "").strip()
         if reason and excluded.get("kind") in TERMINAL_KINDS:
             return "excluded", reason
@@ -38,6 +39,20 @@ def _reason(row, part):
         if reason:
             return "failed", reason
     return "missing", ""
+
+
+def expand_exclusion(row):
+    """Represent legacy whole-image and scoped exclusions as explicit part outcomes."""
+    if not isinstance(row.get("excluded"), dict):
+        return row
+    updated = dict(row)
+    updated["outcomes"] = dict(row.get("outcomes") or {})
+    for part in row_parts(row["excluded"]):
+        status, reason = _reason(row, part)
+        if status != "missing":
+            updated["outcomes"][part] = {"status": status, "reason": reason}
+    del updated["excluded"]
+    return updated
 
 
 def _body(value, part):

@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import time
@@ -30,10 +31,11 @@ DEFAULT_CHUNK = 8 << 20
 class BlobClientError(Exception):
     """带上下文的上传失败（哪一步、哪个文件）。"""
 
-    def __init__(self, message: str, *, code: int | None = None, report: dict | None = None):
+    def __init__(self, message: str, *, code: int | None = None, report: dict | None = None, endpoint: str = ""):
         super().__init__(message)
         self.code = code
         self.report = report or {}
+        self.endpoint = endpoint
 
     @property
     def permanent(self) -> bool:
@@ -43,7 +45,7 @@ class BlobClientError(Exception):
     def from_http(cls, exc: urllib.error.HTTPError, method: str, path: str):
         detail, report = "", {}
         try:
-            raw = exc.read(128 * 1024).decode("utf-8", "replace")
+            raw = exc.read(8 * 1024 * 1024 if path == '/api/blob/reconcile' else 128 * 1024).decode("utf-8", "replace")
             try:
                 body = json.loads(raw)
             except ValueError:
@@ -52,9 +54,10 @@ class BlobClientError(Exception):
                 detail = str(body.get("error") or "")
                 report = body.get("report") if isinstance(body.get("report"), dict) else {}
             detail = detail or raw[:300]
-        except OSError:
+        except (OSError, http.client.HTTPException):
             pass
-        return cls(f"{method} {path} → HTTP {exc.code} {detail}", code=exc.code, report=report)
+        endpoint = f"{method} {path} → HTTP {exc.code}"
+        return cls(detail or f"请求失败（HTTP {exc.code}）", code=exc.code, report=report, endpoint=endpoint)
 
 
 @dataclass
@@ -125,6 +128,8 @@ class BlobClient:
             raise BlobClientError.from_http(exc, method, path) from exc
         except urllib.error.URLError as exc:
             raise BlobClientError(f"{method} {path} 连不上：{exc.reason}") from exc
+        except http.client.HTTPException as exc:
+            raise BlobClientError(f"{method} {path} 响应传输中断：{exc}") from exc
         if not raw:
             return {}
         try:
@@ -195,6 +200,7 @@ class BlobClient:
         if not p.is_file():
             return UploadReport(name, False, error=f"文件不存在：{p}")
 
+        initial_stat = p.stat()
         shas = self.plan(p)
         if not shas:
             return UploadReport(name, False, error="空文件不传")
@@ -212,10 +218,12 @@ class BlobClient:
         uploaded = 0
         total = 0
         i = 0
+        local_sha = hashlib.sha256()
         for i, (sha, buf) in enumerate(self._chunks(p), 1):
             if i > len(shas) or sha != shas[i - 1]:
                 return UploadReport(name, False, error="上传期间文件发生变化")
             total += len(buf)
+            local_sha.update(buf)
             if sha not in have:
                 try:
                     self._retry(lambda: self._request(
@@ -245,13 +253,14 @@ class BlobClient:
                                 uploaded_chunks=uploaded)
 
         remote_sha = str(res.get("sha256") or "")
-        local_sha = hashlib.sha256()
-        with p.open("rb") as fh:
-            while True:
-                buf = fh.read(1 << 20)
-                if not buf:
-                    break
-                local_sha.update(buf)
+        current_stat = p.stat()
+        # 常规路径复用上传时的整文件哈希；源文件变化时仍按当前正文重新校验。
+        if any(getattr(initial_stat, field) != getattr(current_stat, field)
+               for field in ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")):
+            local_sha = hashlib.sha256()
+            with p.open("rb") as fh:
+                while buf := fh.read(1 << 20):
+                    local_sha.update(buf)
         if remote_sha and remote_sha != local_sha.hexdigest():
             return UploadReport(name, False, error="服务端拼出的文件与本机不一致",
                                 chunks=len(shas), uploaded_chunks=uploaded)

@@ -45,15 +45,21 @@ def read(path):
     if meta.get(b'rows') and int(meta[b'rows']) != table.num_rows:
         raise ValueError('画师表记录行数与文件不一致')
     mapping, names_pool = {}, {}
-    for iid, names in zip(table['id'].to_pylist(), table['artists'].to_pylist()):
+    duplicates = set()
+    for row, (iid, names) in enumerate(zip(table['id'].to_pylist(), table['artists'].to_pylist()), 1):
         if not isinstance(names, list) or any(not isinstance(n, str) for n in names):
-            raise ValueError('画师表 artists 列格式不正确')
+            raise ValueError(f'画师表第 {row} 行（图片 ID {iid}）的 artists 列格式不正确')
         normalized = tuple(dict.fromkeys(n.strip() for n in names if n.strip()))
         names = names_pool.setdefault(normalized, list(normalized))
-        key = str(int(iid))
+        try:
+            key = str(int(iid))
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise ValueError(f'画师表第 {row} 行的图片 ID 无效：{iid!r}') from exc
         if key in mapping:
-            raise ValueError('画师表图片 ID 重复')
+            duplicates.add(key)
         mapping[key] = names
+    if duplicates:
+        raise ValueError('画师表图片 ID 重复：' + '、'.join(sorted(duplicates)))
     return mapping, meta.get(b'shard', b'').decode(), table.num_rows
 
 

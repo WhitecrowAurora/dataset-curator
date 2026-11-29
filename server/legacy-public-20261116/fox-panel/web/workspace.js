@@ -28,7 +28,9 @@
     box.detach=sections.detach;
     var dispatch=sections.panels.dispatch,results=sections.panels.results,settings=sections.panels.settings;
     (ws.legacy_repository_overlaps||[]).forEach(function(other){settings.append(node('p','检测到旧仓库重复归属：'+other.repos.join('、')+' 同时位于 '+(other.name||other.workspace_id)+'。请先合并旧工作区；仓库只允许属于一个工作区。'));});
-    dispatch.append(node('h3','在线派单'),node('p','按成员预派分包；已保存配置自动带入，成员上线托管后领取。'));
+    var detachDispatch=window.FoxWorkspaceDispatch.mount(dispatch,ws,post,writable);
+    box.detach=function(){detachDispatch();sections.detach();};
+    dispatch.append(node('h3','预派给成员'),node('p','需要指定分包归属时，可在下方按成员预派；自动分配同样遵守已有预派。'));
     var assistant=window.FoxDispatchAssistant.mount(dispatch,ws,all,api,post,writable,async function(){rememberOptions();reset();await load();},box);
     var offlineLink=node('div'),offlineOpen=node('a','打开独立离线工单');offlineLink.className='fp-workspace-offline';offlineOpen.href='/offline-workorders?ws='+encodeURIComponent(ws.ws_id);offlineOpen.className='fp-btn fp-btn--sm';
     offlineLink.append(node('p','成员无需连接中心时，在独立离线工单页编辑、生成和下载任务。'),offlineOpen);dispatch.append(offlineLink);
@@ -62,7 +64,7 @@
     var targetLabel=node('label','分配方式 '),dispatchTarget=node('select');dispatchTarget.setAttribute('aria-label','分配方式');
     [['user','按用户预派（推荐）'],['device','指定已登记设备']].forEach(function(v){var o=node('option',v[1]);o.value=v[0];dispatchTarget.append(o);});targetLabel.append(dispatchTarget);devices.prepend(targetLabel);
     dispatchTarget.onchange=function(){if(start)start.parentElement.hidden=dispatchTarget.value==='user';update();};
-    if(window.FoxAllocation) window.FoxAllocation.mount(group(settings,'仓库成员许可与自动分配'),ws,all,writable,async function(){var data=await api('/api/workspaces'),current=data.workspaces.find(function(w){return w.ws_id===ws.ws_id;});if(current){ws.allocation_mode=current.allocation_mode;ws.repo_devices=current.repo_devices;ws.repo_users=current.repo_users;}box.dataset.signature=signature(ws,all,writable);reset();await load();});
+    if(window.FoxAllocation) window.FoxAllocation.mount(group(settings,'仓库成员许可'),ws,all,writable,async function(){var data=await api('/api/workspaces'),current=data.workspaces.find(function(w){return w.ws_id===ws.ws_id;});if(current){ws.allocation_mode=current.allocation_mode;ws.repo_devices=current.repo_devices;ws.repo_users=current.repo_users;}box.dataset.signature=signature(ws,all,writable);reset();await load();});
     if(window.FoxSourceCatalog) window.FoxSourceCatalog.mount(group(settings,'源清单与核验设置'),ws.repos||[],writable);
     if(window.FoxArtist)window.FoxArtist.mount(group(settings,'画师注入与仓库分表'),ws.repos||[],writable);
     if(window.FoxResultExports)window.FoxResultExports.mount(results,selected,post);

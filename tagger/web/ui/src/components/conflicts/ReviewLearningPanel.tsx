@@ -32,14 +32,13 @@ export function ReviewLearningPanel() {
     catch (e) { setError(e instanceof Error ? e.message : String(e)) }
     finally { setBusy(false) }
   }
-  return <SectionPanel title="审查偏好与训练文本" description="人工操作自动积累反馈；偏好分辅助选择，不代表标注正确率">
+  return <SectionPanel title="审查偏好与训练文本">
     <div className="flex flex-wrap items-center gap-3 text-xs text-lx-secondary">
       <span>{state?.events ?? 0} 次反馈{state?.training ? ' · 更新评价器中' : ''}</span>
       <button className="lx-btn-ghost text-xs" disabled={busy} onClick={() => void run(() => json(`${BASE}/train`, { method: 'POST' }))}>更新偏好评价器</button>
       <button className="lx-btn-ghost text-xs" disabled={busy} onClick={() => void run(load)}>刷新</button>
       <a className="text-lx-accent" href={`${BASE}/export`} download>导出反馈样本</a>
     </div>
-    <p className="mt-2 text-xs text-lx-muted">文本偏好学习描述风格；发色偏好学习你对视觉模型结果的取舍。撤销与自动策略不会作为人工优选样本。</p>
     {Object.entries(state?.models ?? {}).map(([kind, model]) => <p key={kind} className="mt-1 text-xs text-lx-secondary">
       {kind === 'hair' ? '发色' : kind === 'nl' ? '描述' : '标签'}：{model.images} 张图 / {model.pairs} 对偏好；
       {model.validation_accuracy === null ? '尚无独立图片评估' : `留出 ${model.validation_images} 张图、${model.validation_pairs} 对，一致率 ${(model.validation_accuracy * 100).toFixed(1)}%`}
@@ -48,8 +47,8 @@ export function ReviewLearningPanel() {
       {spec && <div className="mt-3 flex flex-col gap-2">
         <SettingRow label="Tokenizer 目录"><input className="lx-input text-xs" value={spec.tokenizer_path} onChange={(e) => setSpec({ ...spec, tokenizer_path: e.target.value })} /></SettingRow>
         <SettingRow label="固定版本"><input className="lx-input text-xs" value={spec.revision} onChange={(e) => setSpec({ ...spec, revision: e.target.value })} /></SettingRow>
-        <SettingRow label="训练 token 硬上限" help="默认 512，最多 512；尽量不超过 384，超过软目标但未到硬上限时保留必要描述"><input type="number" min={1} max={512} className="lx-input text-xs" value={spec.max_length} onChange={(e) => setSpec({ ...spec, max_length: Number(e.target.value) })} /></SettingRow>
-        <SettingRow label="训练文本模板" help="支持 {caption} 和 {tag}；填写实际送入文本编码器的格式"><textarea className="lx-input text-xs" value={spec.template} onChange={(e) => setSpec({ ...spec, template: e.target.value })} /></SettingRow>
+        <SettingRow label="训练 token 硬上限" help="1~512，建议 ≤384"><input type="number" min={1} max={512} className="lx-input text-xs" value={spec.max_length} onChange={(e) => setSpec({ ...spec, max_length: Number(e.target.value) })} /></SettingRow>
+        <SettingRow label="训练文本模板" help="支持 {caption} 与 {tag}"><textarea className="lx-input text-xs" value={spec.template} onChange={(e) => setSpec({ ...spec, template: e.target.value })} /></SettingRow>
         <label><input type="checkbox" checked={spec.add_special_tokens} onChange={(e) => setSpec({ ...spec, add_special_tokens: e.target.checked })} /> 添加特殊 token</label>
         <label><input type="checkbox" checked={spec.chat_template} onChange={(e) => setSpec({ ...spec, chat_template: e.target.checked })} /> 训练端使用 chat template</label>
         {spec.chat_template && <SettingRow label="System 文本"><textarea className="lx-input text-xs" value={spec.system_prompt} onChange={(e) => setSpec({ ...spec, system_prompt: e.target.value })} /></SettingRow>}

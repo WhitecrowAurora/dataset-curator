@@ -35,6 +35,10 @@ native-nl = [
     "safetensors>=0.4",
     "gguf>=0.17",
 ]
+native-triton = [
+    "triton-windows>=3.7.1.post27,<3.8; sys_platform == 'win32'",
+    "triton>=3.3,<3.8; sys_platform == 'linux'",
+]
 # Torii native 的可选 CUDA 加速；不装仍可使用 PyTorch / 默认 llama.cpp。
 # 不使用 FLA 的 [cuda] extra，以免 Windows 被拉入 Linux 的 triton 包。
 torii-accel = [
@@ -109,6 +113,7 @@ include = ["tagger*"]
 [tool.setuptools.package-data]
 "tagger.hair_color" = ["*.jinja"]
 "tagger.inference.qwen3vl.kernels.cuda" = ["*.cu"]
+"tagger.inference.qwen35.kernels.cuda" = ["*.cu"]
 
 [tool.pytest.ini_options]
 # 测试是安全网，不该靠"记得哪个目录"来跑。pytest 直接读这里。

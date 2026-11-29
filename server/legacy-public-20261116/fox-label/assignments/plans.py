@@ -103,6 +103,8 @@ def create(store, dispatch, body, actor):
                 tasks.sort(key=(lambda r: (r['user_id'], r['device_id'], r['repo'], r['package'], r['part'])) if order == 'user' else
                            (lambda r: (r['package'], r['repo'], r['user_id'], r['device_id'], r['part'])))
                 from managed.store import current
+                from scheduling.repository_settings import configurations
+                repository_configs = configurations(c)
                 configs = {}
                 for task in tasks:
                     did = task['device_id']
@@ -111,7 +113,9 @@ def create(store, dispatch, body, actor):
                         configs[did] = config(json.loads(session['config'])) if session else fallback
                     target = c.execute('SELECT config FROM part_assignments WHERE repo=? AND pkg=? AND part=?',
                                        (task['repo'], task['package'], task['part'])).fetchone()
-                    task['config'] = config(json.loads(target['config']), configs[did]) if target else configs[did]
+                    changes = {**(json.loads(target['config']) if target else {}),
+                               **repository_configs.get(task['repo'], {})}
+                    task['config'] = config(changes, configs[did])
                 repositories = [dict(repo=repo, artist=artist_config(c, repo), source=source_config(c, repo)) for repo in ws['repos']]
                 manifest = dict(format=FORMAT, version=1, id='P'+secrets.token_hex(12), created_at=time.time(),
                                 server=server.rstrip('/'), workspace=dispatch.workspace_brief(ws),
@@ -190,6 +194,9 @@ def client(store, dispatch, body):
                 current = {(r['repo'], r['package'], r['part']): r for r in rows(c, dispatch, ws=dispatch.ws_get(c, plan['workspace']['ws_id']))}
                 usable = []
                 from scheduling.policies import repo_order
+                from scheduling.repository_settings import configurations
+                from .preassignment import mismatch
+                repository_configs = configurations(c)
                 allowed = repo_order(c, device, ws=dispatch.workspace_of(c, device))
                 for task in mine:
                     repo_state = c.execute('SELECT enabled FROM repos WHERE repo=?',(task['repo'],)).fetchone()
@@ -202,6 +209,8 @@ def client(store, dispatch, body):
                         raise ValueError('派工已取消或改派，请重新导入：'+task['package'])
                     if task['repo'] not in allowed or any(now[k] != task[k] for k in ('user_id', 'device_id', 'sha256', 'size', 'repo_type', 'annotation')):
                         raise ValueError('派工归属、源分片或画师配置已变化：'+task['package'])
+                    if not prior and mismatch({}, task['config'], task['part'], requirements=repository_configs.get(task['repo'])):
+                        raise ValueError('仓库模型要求已变化，请重新导出分派清单：' + task['repo'])
                     usable.append(task)
                 if not usable:
                     raise ValueError('此分派的任务已经完成')

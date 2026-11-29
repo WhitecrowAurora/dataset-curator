@@ -8,10 +8,15 @@
 <link rel="stylesheet" href="/static/app.css">
 <link rel="stylesheet" href="/static/selection.css">
 <link rel="stylesheet" href="/static/workspace-sections.css">
+<link rel="stylesheet" href="/static/image-statistics.css">
+<link rel="stylesheet" href="/static/nl-language.css">
 <script src="/static/selection.js" defer></script>
 <script src="/static/users.js" defer></script>
 <script src="/static/throughput.js" defer></script>
 <script src="/static/automation.js" defer></script>
+<script src="/static/image-statistics.js" defer></script>
+<script src="/static/nl-language.js?v=3" defer></script>
+<script src="/static/client-versions.js" defer></script>
 <script src="/static/app.js" defer></script>
 <script src="/static/pending-actions.js" defer></script>
 <script src="/static/delivery.js" defer></script>
@@ -21,6 +26,7 @@
 <script src="/static/dispatch-assistant.js" defer></script>
 <script src="/static/workspace-sections.js" defer></script>
 <script src="/static/workspace.js" defer></script>
+<script src="/static/workspace-dispatch.js" defer></script>
 <script src="/static/offline-imports.js" defer></script>
 <script src="/static/offline-jobs.js" defer></script>
 <script src="/static/allocation.js" defer></script>
@@ -67,14 +73,16 @@
       <div class="fp-throughput" id="total-throughput" aria-label="当前总打标速度">
         <strong data-speed>总速度 —</strong><span data-devices>等待更新</span>
       </div>
-      <div id="dispatch-control" class="fp-dispatch-control" aria-label="自动派单控制">
-        <strong data-state role="status">自动派单：读取中</strong>
-        <button class="fp-btn fp-btn--primary fp-btn--sm" type="button" disabled>启动派单</button>
+      <div id="dispatch-control" class="fp-dispatch-control" aria-label="全局派单控制">
+        <strong data-state role="status">全局派单：读取中</strong>
+        <button class="fp-btn fp-btn--primary fp-btn--sm" type="button" disabled>启动全局派单</button>
         <span data-message class="fp-sr" role="status"></span>
       </div>
       <div class="fp-header__actions">
+        <a class="fp-btn fp-btn--ghost fp-btn--sm" href="/monitor">打标监控</a>
         <a class="fp-btn fp-btn--ghost fp-btn--sm" href="/offline-workorders">离线工单</a>
         <a class="fp-btn fp-btn--ghost fp-btn--sm" href="/ai-access">AI 接口</a>
+        <a class="fp-btn fp-btn--ghost fp-btn--sm" href="/image-review">图片抽查</a>
         <span class="fp-pill fp-pill--idle" id="up-pill"></span>
         <label class="fp-check" id="auto-wrap">
           <input type="checkbox" id="auto">
@@ -101,12 +109,78 @@
 
       <section class="fp-page" id="page-overview" hidden>
         <div class="fp-stats" id="ov-stats" aria-busy="false"></div>
+        <section class="fp-card fp-image-statistics" id="image-statistics" aria-labelledby="image-statistics-title">
+          <div class="fp-card__hd">
+            <div>
+              <h2 id="image-statistics-title">图片结果总计</h2>
+              <p class="fp-card__hint" id="image-statistics-status" role="status">等待读取逐图记录</p>
+            </div>
+            <label class="fp-field">
+              <span>统计仓库</span>
+              <select id="image-statistics-repo"><option value="">全部仓库</option></select>
+            </label>
+          </div>
+          <div class="fp-image-statistics__cards" id="image-statistics-cards" aria-busy="true"></div>
+          <p class="fp-image-statistics__note">按当前源版本的已回传结果和已记录争议统计。跳过/排除不算失败，修复后按最新验收扣除；未回传或尚未记录的异常不在统计范围。TAG/NL 同图在每一类内去重，各类别可重叠，不能相加。</p>
+          <details class="fp-image-statistics__details">
+            <summary>查看 TAG / NL 统计与分片明细</summary>
+            <div class="fp-tablewrap" id="image-statistics-parts"></div>
+            <div class="fp-image-statistics__filter">
+              <label class="fp-field">
+                <span>分片筛选</span>
+                <select id="image-statistics-kind">
+                  <option value="attention">仍需处理</option>
+                  <option value="excluded">有跳过/排除</option>
+                  <option value="failed">有失败</option>
+                  <option value="conflicts">有内容/源冲突</option>
+                  <option value="artist_pending">画师待处理</option>
+                  <option value="all">全部已记录分片</option>
+                </select>
+              </label>
+              <span class="fp-card__hint" id="image-statistics-matched"></span>
+            </div>
+            <div class="fp-tablewrap" id="image-statistics-packages"></div>
+          </details>
+        </section>
         <section class="fp-card">
           <div class="fp-card__hd">
             <h2 id="ov-repo-title"></h2>
             <span class="fp-card__hint" id="ov-repo-hint"></span>
           </div>
           <div class="fp-tablewrap" id="ov-repo" aria-busy="false"></div>
+        </section>
+        <section class="fp-card fp-nl-language" id="nl-language" aria-labelledby="nl-language-title">
+          <div class="fp-card__hd">
+            <div><h2 id="nl-language-title">NL 中英文配比</h2>
+              <p class="fp-card__hint">按仓库累计，自动为后续图片补足不足的语言</p></div>
+            <label class="fp-field"><span>仓库</span><select id="nl-language-repo" aria-label="语言配比仓库"></select></label>
+          </div>
+          <p id="nl-language-status" class="fp-card__hint fp-nl-language__status" role="status">正在读取语言统计</p>
+          <div id="nl-language-content" aria-busy="true"></div>
+          <form id="nl-language-form" class="fp-nl-language__form" hidden>
+            <fieldset id="nl-language-fields">
+              <legend>仓库语言设置</legend>
+              <label class="fp-nl-language__toggle"><input type="checkbox" id="nl-language-enabled">自动调节后续任务</label>
+              <label class="fp-field"><span>目标中文比例（%）</span>
+                <input id="nl-language-target" type="number" min="0" max="100" step="0.1" required></label>
+              <label class="fp-field"><span>语言分配方式</span>
+                <select id="nl-language-strategy">
+                  <option value="image">逐图分配</option>
+                  <option value="package">整包分配</option>
+                </select></label>
+              <label class="fp-field"><span>英文 NL 模型</span>
+                <select id="nl-language-english-model">
+                  <option value="">沿用客户端模型</option>
+                  <option value="torii-gate-0.5">ToriiGate-0.5</option>
+                  <option value="qwen3vl-8b">Qwen3-VL-8B</option>
+                  <option value="qwen3vl-8b-abliterated">Qwen3-VL-8B Abliterated</option>
+                </select></label>
+              <span id="nl-language-english" class="fp-card__hint"></span>
+              <button class="fp-btn fp-btn--primary" type="submit" id="nl-language-save">保存仓库设置</button>
+            </fieldset>
+            <p id="nl-language-feedback" class="fp-card__hint" role="status" aria-live="polite"></p>
+          </form>
+          <p class="fp-nl-language__note">保存后用于新领取的分片；已领取与预锁的任务沿用原计划，同图重试保留语言。配比按成功且可判定为中文或英文的图片调节，混合及无法识别的结果单列。需要新版联网托管客户端和支持中英双语的模型；ToriiGate 目前仅能可靠生成英文，不参与自动配比。已有结果不会重跑。</p>
         </section>
         <p class="fp-note" id="ov-note" hidden></p>
         <p class="fp-page__ts fp-card__hint" id="ov-ts"></p>
@@ -153,6 +227,24 @@
       </section>
 
       <section class="fp-page" id="page-devices" hidden>
+        <details class="fp-card" id="client-versions" hidden>
+          <summary id="client-versions-summary">客户端版本统计</summary>
+          <div class="fp-card__hd">
+            <label class="fp-field fp-field--sm"><span>成员 ID</span>
+              <input id="client-version-user" type="search" autocomplete="off"></label>
+            <label class="fp-field fp-field--sm"><span>构建状态</span>
+              <select id="client-version-filter">
+                <option value="">全部构建</option>
+                <option value="latest">最新上报</option>
+                <option value="older">较早构建</option>
+                <option value="unidentified">构建号未知</option>
+              </select></label>
+            <label class="fp-field fp-field--sm"><span>客户端版本</span>
+              <select id="client-version-exact"><option value="">全部版本</option></select></label>
+          </div>
+          <p class="fp-card__hint" id="client-versions-status" role="status"></p>
+          <div class="fp-tablewrap" id="client-version-members"></div>
+        </details>
         <section class="fp-card">
           <div class="fp-card__hd">
             <h2 id="dev-title"></h2>

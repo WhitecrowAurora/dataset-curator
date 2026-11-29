@@ -22,9 +22,11 @@ from ..center_runtime.network import DEFAULTS as NETWORK_DEFAULTS, config as net
 from ..center_runtime import download_network
 from .center_runtime.secrets import Credentials
 from .center_runtime.controller import Controller
+from ..guard import GuardPolicy, normalize_guard_policy, resolve_guard_policy
 from ..storage.atomic import write_bytes
 from ..runtime.processes import spawn_owned
 from ..center_runtime.identity import saved_path
+from ..center_runtime.model_lifecycle import EXIT_RELOAD
 
 ROOT = Path(__file__).resolve().parents[2]
 CENTER_DIR = ROOT / "work" / "center"
@@ -60,6 +62,10 @@ DEFAULTS = {
     "wanted": False,
     "auto_upload": True,
     "auto_start_on_connect": True,
+    "guard": True,
+    "guard_policy": {},
+    "ignore_artist_conflicts": False,
+    "artist_conflict_policy": "force",
 }
 
 # 看门狗策略。FATAL_RC 是"重启也救不了"的退出码：2 配置/用法、3 认证、
@@ -134,7 +140,11 @@ class Center:
         self._last_rc: int | None = None
         # 看板缓存。snapshot() 是每个接口的返回值，而取看板要打一次 HTTP
         # （连不上时最长 6s）——不缓存的话点「开始」「停止」都得先陪等一轮超时。
-        self._board_cache: tuple[float, dict] | None = None
+        from .center_runtime.board import BoardCache
+        self._board_cache = BoardCache()
+        from .center_runtime.connection import ConnectionHealth
+        self._connection = ConnectionHealth()
+        self._connection_identity = None
         # 看门狗状态：_wanted 是"用户希望它在跑"，和 running（此刻真在跑）分开。
         # 用户点停止 → _wanted=False，进程被我们杀掉也不会被拉起；进程自己崩了 →
         # _wanted 仍为 True，到点自动重新拉起。
@@ -143,6 +153,7 @@ class Center:
         self._restarts = 0
         self._spawn_at = 0.0
         self._argv: list[str] = []
+        self._totals = {"successful": 0, "skipped": 0, "failed": 0}
         self.credentials = Credentials(self.dir)
         from ..storage.logs import RunLog
         self.log_file = RunLog(self.dir / 'logs', 'center')
@@ -165,6 +176,9 @@ class Center:
             saved = {}
         cfg = dict(DEFAULTS)
         cfg.update({k: v for k, v in saved.items() if k in DEFAULTS})
+        if "artist_conflict_policy" not in saved and saved.get("ignore_artist_conflicts"):
+            cfg["artist_conflict_policy"] = "ignore"
+        cfg["ignore_artist_conflicts"] = cfg["artist_conflict_policy"] == "ignore"
         cfg.update(hosting_mode='passive',wait=False,idle_timeout=0)
         return cfg
 
@@ -183,10 +197,27 @@ class Center:
             if key in _NON_EMPTY and isinstance(val, str) and not val.strip():
                 continue
             cfg[key] = val
+        if kw.get("artist_conflict_policy") is None and kw.get("ignore_artist_conflicts") is not None:
+            cfg["artist_conflict_policy"] = "ignore" if kw["ignore_artist_conflicts"] else "pause"
+        if cfg["artist_conflict_policy"] not in ("force", "pause", "ignore"):
+            raise ValueError("画师冲突处理方式无效")
+        cfg["ignore_artist_conflicts"] = cfg["artist_conflict_policy"] == "ignore"
         cfg.update(execution_config(cfg))
         cfg.update(hosting_mode='passive',wait=False,idle_timeout=0)
         cfg.update(network_config(cfg))
         cfg.update(download_network.config(cfg))
+        cfg["guard"] = bool(cfg.get("guard", True))
+        raw_guard = cfg.get("guard_policy")
+        if raw_guard is not None and not isinstance(raw_guard, dict):
+            raise ValueError("硬件保护参数格式不正确")
+        cfg["guard_policy"] = normalize_guard_policy(raw_guard or {})
+        if cfg["guard"] and cfg["guard_policy"]:
+            from ..config import DEFAULT_TIERS, ConfigError, load_ops, load_tier_table
+            try:
+                base = load_ops(load_tier_table(DEFAULT_TIERS)).guard_policy()
+            except ConfigError:
+                base = GuardPolicy()
+            resolve_guard_policy(cfg["guard_policy"], base=base)
         write_bytes(self.cfg_path, json.dumps(cfg, ensure_ascii=False, indent=2).encode("utf-8"))
         return cfg
 
@@ -199,6 +230,12 @@ class Center:
             if token is not None or remember is not None:
                 self.credentials.update(token, remember)
         return self.snapshot()
+
+    def duty_feedback(self):
+        from ..storage.atomic import read_json
+        feedback = read_json(self.dir / 'duty-feedback.json') if self.running else None
+        if feedback and feedback.get('at', 0) >= self._spawn_at:
+            return feedback
 
     def progress(self) -> dict:
         # current 文件保留给续做、交付记录和本地探测；待机时不当实时进度上报。
@@ -238,27 +275,35 @@ class Center:
         env["FOXLABEL_WORKER_CONFIG"] = str(self.worker_cfg)
         env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
         env["PYTHONUNBUFFERED"] = "1"
-        env['FOXLABEL_LOCAL_COMPLETE'] = '0' if self.config()['auto_upload'] else '1'
+        local = self.config()
+        env['FOXLABEL_LOCAL_COMPLETE'] = '0' if local['auto_upload'] else '1'
+        env['FOXLABEL_ARTIST_CONFLICT_POLICY'] = local['artist_conflict_policy']
+        env['FOXLABEL_IGNORE_ARTIST_CONFLICTS'] = '1' if local['ignore_artist_conflicts'] else '0'
         # 子进程的 print 走 locale 编码（Windows 上是 cp936），而管道那头我们
         # 按 UTF-8 解 —— 不钉死这一项，页面日志里的中文全是"�"。
         env["PYTHONIOENCODING"] = "utf-8"
         if token := self.credentials.effective_token():
             env["HF_TOKEN"] = token
         cfg = execution if execution is not None else (self.runtime.resolved or self.config())
-        local = self.config()
         env.update(network_environment(self.identity().get('server') or local['server'], local))
         env.update(download_network.environment(local))
         env["TAGGER_DL_CONNS"] = str(cfg.get("download_conns",4))
         env["FOXLABEL_CDN_PROBE"] = "1" if cfg.get("cdn_probe",True) else "0"
-        env["LULYNX_CENTER_EXECUTION"] = json.dumps({
-            "url": cfg["tag_url"], "model_name": cfg["served_name"], "mode": cfg["mode"],
-            "tag_backend": cfg["tag_backend"], "tag_device": cfg["tag_device"],
-            "tag_precision": cfg["tag_precision"], "tag_batch": cfg["tag_batch"] or 1,
-            "tag_model_dir": cfg.get("tag_model_dir"), "tag_model": cfg.get("tag_model"),
-            "concurrency": cfg["concurrency"] or 2,
-            "caption_format": cfg.get("caption_format", ""),
-            "runtime_fingerprint": cfg.get("runtime_fingerprint"),
+        guard_policy = normalize_guard_policy(
+            cfg.get("guard_policy") if isinstance(cfg.get("guard_policy"), dict)
+            else (local.get("guard_policy") if isinstance(local.get("guard_policy"), dict) else {})
+        )
+        from ..center_runtime.nl_execution import ENV_CLIENT, ENV_CONFIG, client_settings
+        env[ENV_CLIENT] = json.dumps({
+            **client_settings(cfg),
+            "guard": bool(cfg.get("guard", local.get("guard", True))),
+            "guard_policy": guard_policy,
         })
+        env.pop(ENV_CONFIG, None)
+        if execution is not None and cfg.get("lease_execution"):
+            from .center_runtime.config import EXECUTION_DEFAULTS
+            keys = {*EXECUTION_DEFAULTS, "tag_url", "out_dir"}
+            env[ENV_CONFIG] = json.dumps({k: cfg[k] for k in keys})
         return env
 
     # ------------------------------------------------------------ 登录
@@ -313,7 +358,7 @@ class Center:
             raise CenterError("登录未完成：未保存本机设备身份，请重新连接")
         self.save_config(server=server, user_id=user_id)
         # 身份换了，旧看板已经不是这台设备的事，别让缓存继续显示上一个人的租约。
-        self._board_cache = None
+        self._board_cache.clear()
         if self.config()['auto_start_on_connect']:
             try:
                 self.start(request_start=False)
@@ -339,7 +384,7 @@ class Center:
                 pass
             except OSError as exc:
                 raise CenterError(f"无法停用本机身份：{self.worker_cfg}（{exc}）") from exc
-            self._board_cache = None
+            self._board_cache.clear()
         return self.snapshot()
 
     # ------------------------------------------------------------ 跑
@@ -461,10 +506,13 @@ class Center:
         (self.dir / "stop-request").unlink(missing_ok=True)
         (Path(cfg['out_dir']) / '.fox-current.json').unlink(missing_ok=True)
         env = self._env(cfg)
+        env['LULYNX_CENTER_DUTY_CONFIG'] = str(self.cfg_path.resolve())
         env["FOXLABEL_STOP_FILE"] = str(self.dir / "stop-request")
         env['FOXLABEL_KEEP_LEASES_ON_STOP'] = '1'
         env["FOXLABEL_DRAIN_FILE"] = str(self.dir / "drain-request")
         env['FOXLABEL_HEARTBEAT_DIR'] = str(self.dir / 'heartbeats')
+        env['FOXLABEL_RECYCLE_MODELS'] = '1' if self.runtime.active and cfg['inference_source'] == 'local' else '0'
+        env['FOXLABEL_TOTALS_FILE'] = str((self.dir / 'totals.sqlite3').resolve())
         # 独立进程组：停止时要连 worker 起的孙进程（真正在打标、写产物的那个）
         # 一起收，否则"已停止"只是杀掉了父进程，见 _kill_tree。
         extra = {} if os.name == "nt" else {"start_new_session": True}
@@ -552,9 +600,10 @@ class Center:
                 rc = proc.poll()
             with self._lock:
                 if self._proc is proc:
-                    self._last_rc = rc
+                    self._last_rc = 0 if rc == EXIT_RELOAD else rc
                     self._proc = None
-                    self._push(f"[center] 进程结束，退出码 {rc}")
+                    self._push('[center] 分片执行进程已退出，准备释放显存' if rc == EXIT_RELOAD
+                               else f"[center] 进程结束，退出码 {rc}")
                     self._schedule_restart(rc)
 
     def _schedule_restart(self, rc: int | None) -> None:
@@ -568,6 +617,11 @@ class Center:
         """
         self._next_spawn = 0.0
         if not self._wanted:
+            return
+        if rc == EXIT_RELOAD and self.runtime.active:
+            self._restarts = 0
+            self._next_spawn = time.time() + 0.1
+            self._push('[center] 切换分片：卸载模型后自动续接，保留已下载文件')
             return
         if not self.config().get("watchdog", True):
             return
@@ -634,36 +688,30 @@ class Center:
         return proc is not None and proc.poll() is None
 
     def brief(self) -> dict:
-        """顶栏那盏灯：**此刻能不能连上调度中心**，不是"以前登上过没有"。
-
-        linked 只看本地身份文件（存过就一直为真，总机关了也一样），所以灯不能
-        用它——那样总机停了灯还绿着，等于没提示。online 才是灯要的那个答案。
-
-        超时压到 2.5s：这个请求每 8 秒来一发，等 6 秒会把顶栏的"没连上"延后
-        好一会儿才显示出来，而人在等着看灯。
-        """
+        """托管时复用真实轮询状态；未托管时观察只读状态请求。"""
         ident = self.identity()
         linked = bool(ident.get("server") and ident.get("user_id")
                       and ident.get("device_id"))
-        online = False
-        reason = ""
-        if linked:
-            got = self._status_call(timeout=2.5)
-            if got is None:
-                online, reason = False, "连不上调度中心：检查网络或总机是否在跑"
-            elif got[0] == 401:
-                online, reason = False, "凭据失效：让管理员重签 secret"
-            elif got[0] != 200:
-                online, reason = False, f"调度中心返回 HTTP {got[0]}"
-            else:
-                online = True
+        session = self.runtime.session
+        if linked and not (self.runtime.active and session and not session.closed):
+            self._status_call(timeout=2.5)
+        connection = self.connection_snapshot() if linked else None
+        from .center_runtime.artist_review import notice
         return {
             "linked": linked,
-            "online": online,
+            "artist_review": notice(self) if linked and not self.running else None,
+            "online": bool(connection and connection['status'] == 'online'),
             "running": self.running,
             "user_id": ident.get("user_id") or "",
-            "reason": reason,
+            "reason": connection['label'] if connection else '',
+            "connection": connection,
         }
+
+    def connection_snapshot(self):
+        session = self.runtime.session
+        if self.runtime.active and session and not session.closed:
+            return session.snapshot()['connection']
+        return self._connection.snapshot()
 
     def board(self) -> dict:
         """只读看板：直接问调度中心要这台设备的租约。**不触发派工**。
@@ -671,21 +719,16 @@ class Center:
         3 秒内复用上一次结果：这个函数被每个接口的返回值带着走，而它要打一次
         远端 HTTP。缓存只是"别让点按钮时陪等等"，永远不会用来做决定。
         """
-        cached = self._board_cache
-        if cached and time.time() - cached[0] < 3.0:
-            age = max(0.0, time.time() - cached[0])
-            leases = []
-            for lease in cached[1].get('leases') or []:
-                value = dict(lease)
-                if isinstance(value.get('expires_in'), (int, float)):
-                    value['expires_in'] = max(0.0, value['expires_in'] - age)
-                if isinstance(value.get('last_beat_ago'), (int, float)):
-                    value['last_beat_ago'] += age
-                leases.append(value)
-            return {**cached[1], 'leases': leases}
-        data = self._board_fetch()
-        self._board_cache = (time.time(), data)
-        return data
+        return self._board_cache.get(self._board_identity, self._board_fetch)
+
+    def _board_identity(self):
+        try:
+            data = json.loads(self.worker_cfg.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        return tuple(data.get(k) for k in ("server", "user_id", "device_id", "secret"))
 
     def _status_call(self, timeout: float) -> tuple[int, dict] | None:
         """拿本机凭据打一次只读的 `/api/v1/status`。
@@ -701,6 +744,11 @@ class Center:
             body = json.loads(self.worker_cfg.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             body = {}
+        identity_key = (server, body.get('user_id'), body.get('device_id'), body.get('secret'))
+        if identity_key != self._connection_identity:
+            from .center_runtime.connection import ConnectionHealth
+            self._connection, self._connection_identity = ConnectionHealth(), identity_key
+        connection = self._connection
         try:
             from ..center_runtime.network import httpx_options
             resp = httpx.post(f"{server.rstrip('/')}/api/v1/status",
@@ -708,11 +756,23 @@ class Center:
                                     "device_id": body.get("device_id"),
                                     "secret": body.get("secret")},
                               timeout=timeout, **httpx_options(server, self.config()))
-            data = resp.json() if resp.content else {}
+            try:
+                data = resp.json() if resp.content else {}
+            except ValueError:
+                resp.raise_for_status()
+                raise
+            if resp.status_code != 200:
+                detail = (data.get('error') or data.get('detail')) if isinstance(data, dict) else ''
+                connection.failure(httpx.HTTPStatusError(
+                    f'中心返回 HTTP {resp.status_code}：{detail or resp.reason_phrase}',
+                    request=resp.request, response=resp), self.credentials.redact)
+                return resp.status_code, data if isinstance(data, dict) else {}
             if not isinstance(data, dict):
-                return None
-        except (httpx.HTTPError, ValueError):
+                raise ValueError('调度中心状态响应格式错误')
+        except (httpx.HTTPError, ValueError) as exc:
+            connection.failure(exc, self.credentials.redact)
             return None
+        connection.success()
         return resp.status_code, data
 
     def _board_fetch(self) -> dict:
@@ -721,12 +781,13 @@ class Center:
             return {"ok": False, "reason": "还没连接"}
         got = self._status_call(timeout=6.0)
         if got is None:
-            return {"ok": False, "reason": "连不上调度中心：检查网络或总机是否在跑"}
+            return {"ok": False, "retryable": True, "reason": "状态同步暂时失败，正在重试"}
         code, data = got
         if code == 401:
             return {"ok": False, "reason": "凭据失效：让管理员重签 secret，再填一次"}
         if code != 200:
-            return {"ok": False, "reason": f"HTTP {code}"}
+            return {"ok": False, "retryable": code in (408, 425, 429) or code >= 500,
+                    "reason": f"HTTP {code}"}
         data["ok"] = True
         # 池子余量（SPEC-parts §7）：新服务端在 status 里直接给了 parts；
         # 老服务端没有，就单独问一次 pool。两次任一失败都不影响看板本身——
@@ -754,9 +815,15 @@ class Center:
     def snapshot(self) -> dict:
         cfg = self.config()
         board = self.board()
+        from ..center_runtime.totals import read as read_totals
+        totals = read_totals(self.dir / 'totals.sqlite3')
+        if totals is not None:
+            self._totals = totals
         from ..center_runtime.lease_state import snapshot as heartbeat_snapshot
         from ..center_runtime.delivery_state import snapshot as delivery_snapshot
+        from ..fox_worker import client_version
         return {
+            "client_version": client_version(),
             "running": self.running,
             "last_rc": self._last_rc,
             # 看门狗状态：页面拿它区分"被停了"和"崩了正在等重启"
@@ -771,8 +838,11 @@ class Center:
             "config": {k: v for k, v in cfg.items() if k not in ("wanted", "cmd_template")},
             "credentials": self.credentials.snapshot(),
             "runtime": self.runtime.snapshot(),
+            "connection": self.connection_snapshot() if self.identity().get('device_id') else None,
             "history": {"running": self.history.running, "status": self.history.status, "message": self.history.message},
             "progress": self.progress(),
+            "totals": dict(self._totals),
+            "live_duty": self.duty_feedback(),
             "delivery": delivery_snapshot(cfg['out_dir']),
             "cmd": self.build_cmd(cfg),
             "identity": self.identity(),

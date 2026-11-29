@@ -46,17 +46,20 @@ def update_json(path, record):
             write_json(path, patch_payload(payload, record))
 
 
-def update_file(path, records, *, image_records=None, tag_index=None):
+def update_file(path, records, *, image_records=None, tag_index=None, image_index=None):
     if tag_index is None:
         from ..text_encoding.artifacts import review_tags
         from ..text_encoding.settings import load
         if load().uses_tags:
             with review_tags(records) as index:
-                return update_file(path, records, image_records=image_records, tag_index=index)
+                return update_file(path, records, image_records=image_records, tag_index=index,
+                                   image_index=image_index)
         tag_index = {}
     path = Path(path)
     matched = set()
-    by_image = {r["request"]["image_id"]: r for r in (image_records if image_records is not None else records).values() if r.get("request", {}).get("image_id")}
+    by_image = image_index if image_index is not None else {
+        r["request"]["image_id"]: r for r in (image_records if image_records is not None else records).values()
+        if r.get("request", {}).get("image_id")}
     with FileLock(path.with_suffix(path.suffix + ".hair.lock")):
         def patch(row):
             tag = row.get("tag")
@@ -110,26 +113,32 @@ def update_file(path, records, *, image_records=None, tag_index=None):
 
 
 def update_artifacts(root, store, job_id):
-    records = {key: store.get(key) for key in store.job_ids(job_id)}
-    if not records:
-        return
-    from ..text_encoding.artifacts import review_tags
-    from ..text_encoding.settings import load
-    if load().uses_tags:
-        with review_tags(records, root=root) as index:
-            return _update_artifacts(root, store, records, index)
-    return _update_artifacts(root, store, records, {})
+    with store.session():
+        records = {key: store.get(key) for key in store.job_ids(job_id)}
+        if not records:
+            return
+        from ..text_encoding.artifacts import review_tags
+        from ..text_encoding.settings import load
+        if load().uses_tags:
+            with review_tags(records, root=root) as index:
+                return _update_artifacts(root, store, records, index)
+        return _update_artifacts(root, store, records, {})
 
 
 def _update_artifacts(root, store, records, tag_index):
     images = {r.get("request", {}).get("image_id"): r for r in records.values()}
+    image_index = {key: record for key, record in images.items() if key}
+    locations = {}
+    for key, record in records.items():
+        fields = record.get("request", {})
+        for location in filter(None, [*fields.get("artifact_shards", []), fields.get("artifact_shard")]):
+            locations.setdefault(location, {})[key] = record
     matched_records = set()
     from ..center_runtime.snapshot import NAME, superseded
     from ..verification.history import read_rows
     for path in Path(root).rglob("*"):
         if path.is_file() and (is_artifact(path) or path.name == NAME) and not superseded(path):
-            located = {key: r for key, r in records.items()
-                       if str(path) in [*r.get("request", {}).get("artifact_shards", []), r.get("request", {}).get("artifact_shard")]}
+            located = locations.get(str(path), {})
             if not located:
                 for row in read_rows([path]):
                     tag = row.get("tag")
@@ -143,7 +152,8 @@ def _update_artifacts(root, store, records, tag_index):
                         break
                 else:
                     continue
-            matched = update_file(path, records, image_records=located or records, tag_index=tag_index)
+            matched = update_file(path, records, image_records=located or records, tag_index=tag_index,
+                                  image_index=None if located else image_index)
             matched_records.update(matched)
             for key in matched:
                 store.set_writeback(key, shard=path)

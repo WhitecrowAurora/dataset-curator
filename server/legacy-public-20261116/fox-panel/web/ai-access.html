@@ -6,7 +6,11 @@
 <p id="ai-message" role="status"></p>
 <section class="wo-card"><h2>连接方式</h2><p>支持 MCP Streamable HTTP。AI 客户端填写下面的地址，并在请求头配置 Authorization: Bearer 密钥。</p>
 <label>MCP 地址 <input id="ai-url" aria-label="MCP 地址" readonly size="48"></label>
-<p>可查询工作区、分片、完整调度配置、设备速度、显存、等待原因；操作权限支持预派单和撤销预派、自动派单启停、强制继续、并发调整、探测、租约释放以及离线工单生成和删除。所有操作仍受原调度规则约束。</p>
+<p>可查询工作区、分片、完整调度配置、设备速度、显存、等待原因；操作权限支持成员加入工作区、预派单和撤销预派、自动派单启停、强制继续、并发调整、探测、租约释放以及离线工单生成和删除。所有操作仍受原调度规则约束。</p>
+<p>成员加入使用 center_workspace_join，提供 ws_id 和 user_id；只设置单台设备时改用 device_id。成员须先连接中心完成登记，设备级归属优先于账号归属。</p>
+<p>NL 语言配比：center_nl_language_statistics 查询各仓库累计比例、目标和在途配额，center_nl_review 抽查具体分片正文。center_repository_settings 使用 action=language、policy={enabled,target_zh_ratio} 设置仓库目标，中文比例为 0～1，英文为余数。启用后调整后续新领取分片，需要新版联网托管客户端；历史正文不会重跑，已领取任务保留计划。也可在概览的「NL 中英文配比」中保存设置。</p>
+<p>自动配比还需要模型支持中英双语。ToriiGate 目前仅能可靠生成英文，不参与语言配额；如果设备都使用 Torii，设置目标不能自动补足中文。</p>
+<p>仓库模型设定：先用 center_repositories 查询，再用 center_repository_settings 设置各仓库独立的 TAG／NL 模型、引擎、量化和并发建议。update 局部修改，unset 取消指定字段，clear 清除本仓库要求。后续领取与预锁升级按仓库核对，已设置字段优先于预派模板；不改运行中分片或本机模型，并发差异只提示、不阻断接单。</p>
 <p>撤销预派只取消尚未领取的用户分项；执行包和预锁包请先预览再释放。撤销不会暂停自动派单，若不希望重新分派，应先暂停总派单。更新后请重新连接 AI 客户端刷新工具列表。</p>
 <p>若 AI 客户端只支持本地 stdio，可使用配套 Python 桥接脚本。<a href="/api/ai-access/bridge" download>下载桥接脚本和配置说明</a>（Python 3.10+，无需安装依赖）。</p>
 </section>

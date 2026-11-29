@@ -49,7 +49,9 @@ def _load_nvrtc():
 
 
 class Runtime:
-    def __init__(self):
+    def __init__(self, source=None, names=("dequantize", "gemv", "gemv_batch")):
+        self.source = Path(source) if source is not None else Path(__file__).with_name("gguf.cu")
+        self.names = names
         self.nvrtc = _load_nvrtc()
         self.driver = C.CDLL("nvcuda.dll" if os.name == "nt" else "libcuda.so.1")
         self._ptx_cache, self._modules = {}, {}
@@ -73,11 +75,11 @@ class Runtime:
         key = kind, architecture
         if key in self._ptx_cache:
             return self._ptx_cache[key]
-        source = f"#define KIND {kind}\n".encode() + Path(__file__).with_name("gguf.cu").read_bytes()
+        source = f"#define KIND {kind}\n".encode() + self.source.read_bytes()
         program = C.c_void_p()
-        _check(self.create(C.byref(program), source, b"gguf.cu", 0, None, None), "nvrtcCreateProgram")
+        _check(self.create(C.byref(program), source, self.source.name.encode(), 0, None, None), "nvrtcCreateProgram")
         try:
-            # Disable contraction in the reader to preserve GGUF dequantization.
+            # Match the reference's separate FP32 multiplies and additions.
             options = [f"--gpu-architecture=compute_{architecture}".encode(), b"--std=c++11", b"--fmad=false"]
             status = self.compile(program, len(options), (C.c_char_p * len(options))(*options))
             if status:
@@ -102,7 +104,7 @@ class Runtime:
         module = C.c_void_p()
         _check(self.load(C.byref(module), self.compile_ptx(kind, architecture)), "cuModuleLoadData")
         functions = {}
-        for name in ("dequantize", "gemv"):
+        for name in self.names:
             function = C.c_void_p()
             _check(self.function(C.byref(function), module, name.encode()), "cuModuleGetFunction")
             functions[name] = function
@@ -124,10 +126,10 @@ class Runtime:
         _check(self.launch(function, *grid, threads, 1, 1, 0, C.c_void_p(stream), params, None), "cuLaunchKernel")
 
 
-@lru_cache(maxsize=1)
-def get_runtime():
+@lru_cache(maxsize=8)
+def get_runtime(source=None, names=("dequantize", "gemv", "gemv_batch")):
     try:
-        return Runtime()
+        return Runtime(source, names)
     except OSError as exc:
-        logging.getLogger(__name__).warning("CUDA 量化加速不可用，使用 Torch 兼容计算：%s", exc)
+        logging.getLogger(__name__).warning("CUDA 兼容加速不可用，使用 Torch 计算：%s", exc)
         return None

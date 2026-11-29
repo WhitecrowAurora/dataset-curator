@@ -9,6 +9,8 @@ def page(c, dispatch, device=None, ws_id=None, offset=0):
     if offset < 0:
         raise ValueError("分页位置不能为负数")
     ws = dispatch.workspace_of(c, device) if device else dispatch.ws_get(c, ws_id)
+    from .workspace_dispatch import restricted_repos
+    assigned_repos = restricted_repos(c) if device else set()
     repos = ws["repos"] if ws is not None else [r['repo'] for r in c.execute('SELECT repo FROM repos WHERE enabled=1')]
     if device:
         from .policies import repo_order
@@ -30,6 +32,13 @@ def page(c, dispatch, device=None, ws_id=None, offset=0):
     page_keys = {(r['repo'], r['id']) for r in rows}
     page_assignments = [dict(a) for a in c.execute('SELECT * FROM part_assignments') if (a['repo'], a['pkg']) in page_keys]
     pending_states = states(c, dispatch, page_assignments) if not device else {}
+    from .repository_settings import configurations
+    repository_configs = configurations(c)
+    configuration = {}
+    if device:
+        from managed.store import current
+        session = current(c, device['device_id'])
+        configuration = json.loads(session['config']) if session else {}
     from delivery.conflicts import blocked
     for key, parts in blocked(c).items():
         busy.setdefault(key, set()).update(parts)
@@ -51,7 +60,13 @@ def page(c, dispatch, device=None, ws_id=None, offset=0):
         if device:
             free, _ = eligible(dispatch, device, item, busy.get((r['repo'], r['id']), ()),
                                {a['part']: a for a in assignments}, target['user_id'] if target else None,
-                               q['device_id'] if q else None)
+                               q['device_id'] if q else None, only_assigned=r['repo'] in assigned_repos)
+            from assignments.preassignment import mismatch
+            targets = {a['part']: a for a in assignments}
+            item['configuration_mismatch'] = {part: different for part in free if (different := mismatch(
+                targets.get(part, {}), configuration, part, requirements=repository_configs.get(r['repo'])))}
+            free = [part for part in free if part not in item['configuration_mismatch']]
+        item['execution_config'] = repository_configs.get(r['repo'], {})
         item['assignments'] = assignments
         for target in assignments:
             target['state'] = '执行中' if any(l['part'] == target['part'] for l in occupied) else pending_states.get((r['repo'], r['id'], target['part']), '待领取')
@@ -61,7 +76,7 @@ def page(c, dispatch, device=None, ws_id=None, offset=0):
         item['claimable'] = bool(free) and (not device or ws is None or bool(ws.get('allow_manual_claim')))
         item['working_device'] = occupied[0]['device_id'] if occupied else None
         item['assigned_device'] = q['device_id'] if q else None
-        proof = c.execute('SELECT report_json FROM package_artifacts WHERE repo=? AND pkg=? AND source_sha256=?',
+        proof = c.execute('SELECT report_json FROM package_artifacts INDEXED BY idx_artifact_report WHERE repo=? AND pkg=? AND source_sha256=?',
                           (r['repo'], r['id'], r['sha256'])).fetchone()
         item['verification'] = json.loads(proof['report_json']) if proof else None
         from source_catalog.store import status as source_status

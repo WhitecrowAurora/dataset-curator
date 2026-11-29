@@ -55,7 +55,7 @@ function pct(done: number, size: number): number {
   return Math.min(100, Math.max(0, (done / size) * 100))
 }
 
-export function Downloads() {
+export function Downloads({ embedded = false }: { embedded?: boolean }) {
   const [repo, setRepo] = useState('')
   const [token, setToken] = useState('')
   const [revision, setRevision] = useState('main')
@@ -235,31 +235,35 @@ export function Downloads() {
   const active = (state?.running ?? 0) + (state?.queued ?? 0) > 0
   const todo = files.filter((f) => !cached.has(f))
 
+  const downloadAction = active ? (
+    <button type="button" className="lx-btn-ghost" onClick={() => void cancelAll()}>
+      <PauseCircle size={14} className="mr-1.5 inline" />
+      全部暂停
+    </button>
+  ) : (
+    <button
+      type="button"
+      className="lx-btn-primary lx-launch-glow inline-flex items-center gap-1.5"
+      disabled={!selected.size || busy}
+      onClick={() => void start()}
+    >
+      <Download size={14} />
+      {busy ? '提交中…' : selected.size ? `下载 ${selected.size} 片` : '下载分片'}
+    </button>
+  )
+
   return (
-    <div className="lx-page-enter mx-auto flex max-w-6xl flex-col gap-3.5">
-      <PageHeader
-        icon={<HardDriveDownload size={17} />}
-        eyebrow="下载"
-        title="分片下载"
-        actions={
-          active ? (
-            <button type="button" className="lx-btn-ghost" onClick={() => void cancelAll()}>
-              <PauseCircle size={14} className="mr-1.5 inline" />
-              全部暂停
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="lx-btn-primary lx-launch-glow inline-flex items-center gap-1.5"
-              disabled={!selected.size || busy}
-              onClick={() => void start()}
-            >
-              <Download size={14} />
-              {busy ? '提交中…' : selected.size ? `下载 ${selected.size} 片` : '下载分片'}
-            </button>
-          )
-        }
-      />
+    <div className={embedded ? 'flex flex-col gap-3.5' : 'lx-page-enter mx-auto flex max-w-6xl flex-col gap-3.5'}>
+      {embedded ? (
+        <div className="flex items-center justify-end gap-2">{downloadAction}</div>
+      ) : (
+        <PageHeader
+          icon={<HardDriveDownload size={17} />}
+          eyebrow="下载"
+          title="分片下载"
+          actions={downloadAction}
+        />
+      )}
 
       {error && <ErrorBox error={error} title="操作失败" />}
 
@@ -418,7 +422,7 @@ export function Downloads() {
               </StatusChip>
             }
           >
-            <SettingRow label="磁盘预留余量（GB）">
+            <SettingRow label="磁盘预留余量（GB）" wide>
               <input
                 type="number"
                 className="lx-input font-mono tabular-nums"
@@ -428,7 +432,7 @@ export function Downloads() {
                 onChange={(e) => setReserveGb(Math.max(0, Number(e.target.value) || 0))}
               />
             </SettingRow>
-            <SettingRow label="多线程下载">
+            <SettingRow label="多线程下载" wide>
               <label className="flex cursor-pointer items-center gap-2 text-xs text-lx-secondary">
                 <input
                   type="checkbox"
@@ -440,7 +444,7 @@ export function Downloads() {
               </label>
             </SettingRow>
             {multi && (
-              <SettingRow label="并发线程数" help="建议 4~8">
+              <SettingRow label="并发线程数" wide help="建议 4~8">
                 <input
                   type="number"
                   className="lx-input font-mono tabular-nums"
@@ -468,7 +472,7 @@ export function Downloads() {
               </StatusChip>
             }
           >
-            <SettingRow label="代理地址">
+            <SettingRow label="代理地址" wide>
               <input
                 className="lx-input font-mono text-xs"
                 value={proxy}

@@ -8,6 +8,7 @@ import threading
 
 from assignments import offline
 from delivery.reconciliation import accept_rows
+from delivery.cache import upload_owner
 from .archive import Archive, MAX_UPLOAD
 
 UPLOAD_LOCK = threading.Lock()
@@ -146,7 +147,7 @@ def publish(delivery, archive, lease, device):
         for start in range(0, len(data), 8 * 1024 * 1024):
             block = data[start:start + 8 * 1024 * 1024]
             sha = hashlib.sha256(block).hexdigest()
-            delivery.blobs.put_chunk(sha, block);chunks.append(sha)
+            delivery.cache.put_chunk(upload_owner(lease, device), sha, block);chunks.append(sha)
         delivery.publish(lease, device, {'name': name, 'chunks': chunks, 'bytes': len(data)})
 
 

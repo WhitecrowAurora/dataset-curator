@@ -5,7 +5,7 @@ import threading
 import time
 
 from .config import execution_config
-from .inference import Cancelled, InferenceRuntime, options
+from .inference import Cancelled, InferenceRuntime, options, resolve_nl_profile
 from .managed import ManagedSession
 
 
@@ -132,13 +132,30 @@ class Controller:
     def _prepare(self, cfg, cancel, command, session):
         try:
             self.phase("preparing", "准备本机打标配置")
-            resolved = self.inference.prepare(cfg, self.center.credentials.effective_token(), cancel)
+            from ...center_runtime.nl_execution import supported as lease_execution
+            if session and lease_execution(cfg):
+                from ...config import ConfigError
+                from ...hardware import visible_gpus
+
+                self.inference.stop(True)
+                self.inference.local_required = False
+                resolved = {**cfg, "lease_execution": True}
+                if not cfg["nl_model"]:
+                    try:
+                        profile, _, _ = resolve_nl_profile(cfg, visible_gpus())
+                    except ConfigError:
+                        # 旧默认档不可用时，仍可领取指定其他模型的租约。
+                        pass
+                    else:
+                        resolved["nl_model"] = profile.model.key
+            else:
+                resolved = self.inference.prepare(cfg, self.center.credentials.effective_token(), cancel)
             with self.center._lock:
                 if cancel.is_set() or not self.active:
                     raise Cancelled("已停止")
                 self.resolved = resolved
                 self.center._spawn(resolved)
-            self.phase("running", "模型已就绪，开始领片")
+            self.phase("running", "开始领片，按租约准备模型" if resolved.get("lease_execution") else "模型已就绪，开始领片")
             self._capabilities = None
             if command and session:
                 session.record(command, "applied")
@@ -214,6 +231,8 @@ class Controller:
     def tick(self):
         if not self.active or self.stopping:
             return
+        if self.session and not self.session.closed:
+            self.session.connection_notice()
         self.telemetry.refresh()
         if self.pending and not self.working:
             with self.lock:
@@ -267,7 +286,7 @@ class Controller:
             if self._capabilities is None or time.monotonic() - self._capabilities_at >= 30:
                 catalog = options()
                 self._capabilities = {"devices": catalog["devices"], "engines": catalog["engines"],
-                                      "actions": ["configure", "probe", "force_continue"],
+                                      "actions": ["configure", "probe", "force_continue", "artist_review"],
                                       "engine_status": catalog["engine_status"],
                                       "tag_models": [{"backend": x["backend"], "ready": x["ready"]}
                                                      for x in catalog["tag_models"]],
@@ -275,6 +294,11 @@ class Controller:
                                                      ("key", "raw_ready", "ready", "gguf_ready", "quantized")}
                                                     for x in catalog["nl_models"]]}
                 self._capabilities_at = time.monotonic()
+            from ...center_runtime.nl_language import supported_config
+            from ...center_runtime.nl_execution import supported as lease_execution
+            config = self.center.config()
+            self._capabilities["nl_language_plan_v1"] = supported_config(config, self.resolved)
+            self._capabilities["nl_language_plan_v2"] = lease_execution(config) and "llamacpp" in self._capabilities["engines"]
             state = {"status": self.status, "message": self.message, "error": self.error,
                      "running": self.center.running, "last_rc": self.center._last_rc,
                      "preparing": self.preparing,
@@ -286,10 +310,23 @@ class Controller:
                      "history_running": self.center.history.running,
                      "history_status": self.center.history.status,
                      "history_message": self.center.history.message}
+            from ...center_runtime.delivery_state import snapshot as delivery_snapshot
+            from .artist_review import pending as pending_review, automatic, try_automatic
+            cfg = self.center.config()
+            delivery = delivery_snapshot(cfg['out_dir'])
+            has_review = pending_review(delivery)
+            auto_review = automatic(cfg, delivery)
+            if has_review:
+                review = delivery['report']['artist_reinject']
+                state['artist_review'] = {'lease_id': delivery['lease_id'], 'status': delivery['status'],
+                                          'review_count': review['review_count'], 'image_count': review.get('image_count'),
+                                          'image_ids': (review.get('image_ids') or [])[:20]}
             if not self.center.running and getattr(self.center, '_next_spawn', 0):
                 state.update(status='recovering', message='执行暂时中断，等待自动补传或恢复')
             elif session.start_requested and not self.working and self.status == 'failed':
                 state.update(status='managed_idle', error='', message='等待中心确认恢复接单')
+            if auto_review and not self.working:
+                state.update(status='recovering', message='等待按画师表自动修正并补报')
             commands = session.poll(state, self._capabilities)
             if session.automation.get('desired') == 'paused':
                 with self.lock, self.center._lock:
@@ -322,10 +359,23 @@ class Controller:
                             # 开始指令依据请求发出时的快照生成；本机可能刚进入检查。
                             # 保留未确认指令，下一轮空闲后执行，避免误报失败并永久暂停。
                             break
+                        if action == 'start' and auto_review and try_automatic(self.center, session, delivery):
+                            # 中心可能已排好 start。先让同一租约补报，再确认这条开始指令。
+                            break
+                        if action == 'start' and has_review and delivery['report'].get('auto_force_failed'):
+                            session.last_seq = command['seq']
+                            session.record(command, 'failed', '自动修正未完成，请先处理画师核对记录')
+                            continue
                         if action == "check":
                             session.last_seq = command["seq"]
                             session.record(command, "accepted")
                             self.center.history.launch(command, session)
+                            continue
+                        if action == 'artist_review':
+                            session.last_seq = command['seq']
+                            session.record(command, 'accepted')
+                            from .artist_review import start as resolve_artist
+                            resolve_artist(self.center, changes['policy'], changes['lease_id'], command, session)
                             continue
                         session.last_seq = command["seq"]
                         session.record(command, "accepted")
@@ -361,15 +411,11 @@ class Controller:
                 if action == "stop":
                     self.stop_work()
                     session.record(command, "applied")
+            if auto_review and not commands:
+                try_automatic(self.center, session, delivery)
         except Exception as exc:
             if session and not session.closed:
-                session.status = "offline"
-                session.error = self.center.credentials.redact(str(exc))
-                session.failures += 1
-                delay = min(30, 5 * 2 ** min(session.failures - 1, 3))
-                session.next_poll = time.time() + delay
-                if session.failures == 1:
-                    self.center._push(f'[center] 调度中心暂时断连，指令结果已保留；稍后自动重连：{session.error}')
+                session.failed(exc)
         finally:
             self._polling = False
 

@@ -122,3 +122,11 @@
 ## 工作区派单方式
 
 `center_workspace_dispatch(ws_id, mode)` 设置工作区分包方式：`auto` 自动分配待处理分项，`preassigned` 仅领取已指定给本用户或设备的分项。沿用模型要求、预派归属和任务范围；保留当前包、已预锁包及设备暂停。`center_dispatch_control` 仍控制全局启停；工作区 `allocation_mode` 控制仓库成员许可，与分包方式不同。
+
+## 查询分片描述长度验收
+
+调用只读工具 center_nl_token_quality，参数示例：
+
+    {"repo":"MatchaCuratio/Anime-2024Dru768-8M","package":"shard-000155.tar"}
+
+返回 caption_length 中的平均、最小和最大训练 token 数，低于 100 token 的图片数与占比，以及整片 5% 阈值、是否超标、待补数量和验收状态。超标表示中心已经将短描述单独退回补做；该查询不会触发重打。旧分片没有保存该验收快照时，caption_length 为 null。

@@ -89,6 +89,8 @@ TOOLS = [
          schema(dict(repo=REPO, package=TEXT, sample_size=dict(type='integer', minimum=0, maximum=30),
                      seed=dict(type='integer', minimum=0, maximum=2147483647),
                      language=dict(type='string', enum=['all', 'zh', 'en', 'mixed', 'other', 'unknown'])), ('repo', 'package'))),
+    tool('center_nl_token_quality', '查询指定分片 NL 描述长度验收：平均长度、低于 100 token 的图片数及占比、整片 5% 阈值是否超标、待补数量和验收状态。只读，不会触发重打。先从 center_packages 取得完整 repo/package。统计来自当前版本的服务端验收快照；旧分片没有保存长度统计时 caption_length 为 null。',
+         schema(dict(repo=REPO, package=TEXT), ('repo', 'package'))),
     tool('center_offline_jobs', '分页查询已有离线工单，不返回工单身份密钥。',
          schema(dict(ws_id=TEXT,offset=dict(type='integer',minimum=0)))),
     tool('center_dispatch_state', '查询在线自动派单运行状态及当前包、预锁、离线租约数量。', schema()),
@@ -187,6 +189,19 @@ def call(handler, identity, name, args):
     if name=='center_client_versions':return clean(up.get('/admin/v1/client-versions?'+urlencode(args),cache=False))
     if name=='center_packages':return clean(up.get('/admin/v1/workspace-packages?'+urlencode(args),cache=False))
     if name=='center_nl_review':return clean(up.get('/admin/v1/nl-review?'+urlencode(args),cache=False,timeout=60))
+    if name=='center_nl_token_quality':
+        query = {**args, 'sample_size': 0, 'seed': 0}
+        result = clean(up.get('/admin/v1/nl-review?'+urlencode(query),cache=False,timeout=60))
+        length = result.get('caption_length')
+        if isinstance(length, dict):
+            fields = ('count', 'average', 'min', 'max', 'below_100', 'images',
+                      'below_100_ratio', 'threshold', 'max_short_percent',
+                      'exceeded', 'pending_redo', 'requeued', 'status')
+            result['caption_length'] = {key: length[key] for key in fields if key in length}
+        return {key: result[key] for key in (
+            'ok', 'repo', 'package', 'status', 'nl_status', 'nl_complete',
+            'source_verification_state',
+            'expected_images', 'caption_length', 'note') if key in result}
     if name=='center_nl_language_statistics':return clean(up.get('/admin/v1/nl-language?'+urlencode(args),cache=False))
     if name=='center_offline_jobs':return clean(up.get('/admin/v1/offline-tasks?'+urlencode(args),cache=False))
     if name=='center_dispatch_state':return clean(up.get('/admin/v1/scheduling?summary=automation',cache=False))

@@ -50,13 +50,15 @@ def pick(c, dispatch, device, p=None, exclude=None, allow_tuning=False):
     from managed.store import current
     session = current(c, device['device_id'])
     configuration = json.loads(session['config']) if session else {}
-    from nl_language.allocation import required_policy, supports_models
-    from nl_language.store import policy as language_policy
-    requires_models = {repo for repo in allowed if required_policy(language_policy(c, repo))}
-    capable = supports_models(session)
+    from nl_language.allocation import (compatible, estimate, external_package_model,
+                                       package_ratio, package_seed, policy_models,
+                                       required_models, required_policy)
+    from nl_language.user_modes import effective
+    language_policies = {repo: effective(c, repo, device['user_id']) for repo in allowed}
+    language_stats = {}
     from managed.parallel import permissions
     allowed_tuning=permissions(json.loads(session['capabilities'])) if allow_tuning and session and not session['released'] else {}
-    from assignments.preassignment import mismatch
+    from assignments.preassignment import center_controls_model, mismatch
     from .repository_settings import configurations
     repository_configs = configurations(c)
     rows = c.execute("SELECT p.*,t.user_id target_user,q.device_id queued_device,q.actor queued_actor"
@@ -73,12 +75,47 @@ def pick(c, dispatch, device, p=None, exclude=None, allow_tuning=False):
         mine, specified = eligible(dispatch, device, row, busy.get(key, ()),
                                    {part: assignments.get((*key, part)) for part in dispatch.PARTS},
                                    row['target_user'], row['queued_device'], only_assigned=row['repo'] in assigned_repos)
-        if row['repo'] in requires_models and (not capable or not row.get('sha256')):
-            mine = [part for part in mine if part != 'nl']
+        if 'nl' in mine:
+            cfg = language_policies[row['repo']]
+            model_requirements = None
+            external_nl_model = None
+            if cfg['strategy'] == 'package' and required_policy(cfg):
+                stats = language_stats.get(row['repo'])
+                if stats is None:
+                    from nl_language.statistics import summary
+                    stats = language_stats[row['repo']] = summary(c, row['repo'])
+                count, _, _ = estimate(c, row, stats)
+                ratio = package_ratio(c, row, cfg['target_zh_ratio'], package_seed(row),
+                                      stats=stats, count=count)
+                model_requirements = required_models(policy_models(cfg), ratio)
+                supported = compatible(c, device, session, row, cfg,
+                                       package_ratio_value=ratio)
+                if supported:
+                    external_nl_model = external_package_model(
+                        device, dict(version=3, strategy='package', zh_ratio=ratio,
+                                     models=policy_models(cfg)))
+            else:
+                image_ratio = None
+                if cfg['strategy'] != 'package' and required_policy(cfg):
+                    stats = language_stats.get(row['repo'])
+                    if stats is None:
+                        from nl_language.statistics import summary
+                        stats = language_stats[row['repo']] = summary(c, row['repo'])
+                    image_ratio = stats['next_zh_ratio']
+                    model_requirements = required_models(policy_models(cfg), image_ratio)
+                supported = compatible(c, device, session, row, cfg,
+                                       image_ratio=image_ratio)
+            if not supported:
+                mine = [part for part in mine if part != 'nl']
         if not mine:
             continue
+        center_model = ('nl' in mine
+                        and center_controls_model(language_policies[row['repo']], session,
+                                                  model_requirements))
         mine = [part for part in mine if not mismatch(assignments.get((*key, part), {}),
-                configuration, part, allowed_tuning, repository_configs.get(row['repo']))]
+                configuration, part, allowed_tuning, repository_configs.get(row['repo']),
+                center_plan_controls_model=center_model,
+                external_nl_model=external_nl_model if part == 'nl' else None)]
         if not mine:
             continue
         if plan_scope is not None:
@@ -119,21 +156,37 @@ def valid_prelock(c, dispatch, device, lease, allow_tuning=False):
     from managed.store import current
     from assignments.preassignment import mismatch
     session = current(c, device['device_id'])
+    center_model = False
     if 'nl' in leases.parts(lease):
-        from nl_language.allocation import lease_plan, required_policy, supports_models
-        from nl_language.store import policy as language_policy
+        from nl_language.allocation import (external_package_model, lease_plan,
+                                            required_policy, supports_plan)
+        from nl_language.user_modes import effective
         plan = lease_plan(c, lease['lease_id'])
-        if plan and plan['version'] == 2:
-            if not supports_models(session):
+        external_nl_model = None
+        if plan and plan['version'] in (2, 3):
+            if not supports_plan(device, session, plan):
                 return False
-        elif required_policy(language_policy(c, lease['repo'])):
+            external_nl_model = external_package_model(device, plan)
+            ratio = plan['zh_ratio']
+            models = {language: model for language, model in plan['models'].items()
+                      if ratio not in (0, 1) or language == ('zh' if ratio else 'en')}
+            if external_nl_model is None:
+                from nl_language.allocation import models_ready, supports_models
+                if (not supports_models(session, models, version=plan['version'])
+                        or not models_ready(session, models, lease['repo'], lease['pkg'])):
+                    return False
+                center_model = bool(plan.get('models'))
+        elif required_policy(effective(c, lease['repo'], device['user_id'])):
             return False
     configuration = json.loads(session['config']) if session else {}
     from managed.parallel import permissions
     tuning=permissions(json.loads(session['capabilities'])) if allow_tuning and session and not session['released'] else {}
     from .repository_settings import configurations
     expected = configurations(c).get(lease['repo'])
-    if any(mismatch(assignments.get(part, {}), configuration, part, tuning, expected) for part in leases.parts(lease)):
+    if any(mismatch(assignments.get(part, {}), configuration, part, tuning, expected,
+                    center_plan_controls_model=center_model,
+                    external_nl_model=external_nl_model if part == 'nl' else None)
+           for part in leases.parts(lease)):
         return False
     target = c.execute('SELECT user_id FROM package_targets WHERE repo=? AND pkg=?', (lease['repo'], lease['pkg'])).fetchone()
     queue = c.execute('SELECT device_id FROM package_queue WHERE repo=? AND pkg=?', (lease['repo'], lease['pkg'])).fetchone()

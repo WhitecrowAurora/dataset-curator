@@ -6,6 +6,9 @@ import { SectionPanel } from '../ui/launcher'
 
 const POLL_INTERVAL_MS = 30_000
 const rateFormat = new Intl.NumberFormat(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 3 })
+const countFormat = new Intl.NumberFormat()
+const percentFormat = new Intl.NumberFormat(undefined, { style: 'percent', maximumFractionDigits: 1 })
+const formatPercent = (value: number | null | undefined) => value == null ? '—' : percentFormat.format(value)
 
 export function RepositoryLeaderboard({ active, userId }: { active: boolean; userId?: string }) {
   const [data, setData] = useState<CenterLeaderboard | null>(null)
@@ -42,6 +45,10 @@ export function RepositoryLeaderboard({ active, userId }: { active: boolean; use
   }, [active, userId, refresh])
 
   const selected = data?.repositories.find((item) => item.repo === repo) ?? data?.repositories[0]
+  const tagStats = data?.tag_language_stats
+  const tagLanguageText = !tagStats ? '当前调度中心版本未提供' : tagStats.status === 'disabled' ? '暂无（未启用 TAG）'
+    : tagStats.denominator ? `中文 ${formatPercent(tagStats.ratios.zh)} · 英文 ${formatPercent(tagStats.ratios.en)}`
+      : tagStats.status === 'calculating' ? '统计中' : tagStats.status === 'no_data' ? '暂无' : '暂不可用'
   return <SectionPanel title="仓库打标排行榜" trailing={
     <button className="lx-btn-ghost" type="button" title="刷新排行" aria-label="刷新排行"
       disabled={!userId || loading} onClick={() => setRefresh((value) => value + 1)}>
@@ -61,6 +68,22 @@ export function RepositoryLeaderboard({ active, userId }: { active: boolean; use
         </select>
       </label>
       <p className="mb-2 text-xs text-lx-muted">按中心已确认的分项统计，同一 ID 的同一包只计一次。</p>
+      <div className="mb-3 rounded-lx-sm border border-lx bg-lx-surface-raised px-3 py-2">
+        <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-xs">
+          <span className="text-lx-muted">调度中心 TAG 中英文比例</span>
+          <span className="font-medium tabular-nums">{tagLanguageText}</span>
+        </div>
+        {tagStats && tagStats.status !== 'disabled' && tagStats.denominator > 0 && <>
+          <p className="mt-1 text-[11px] text-lx-muted">
+            已覆盖 {countFormat.format(tagStats.denominator)} 张图：混合 {countFormat.format(tagStats.counts.mixed)} · 其他 {countFormat.format(tagStats.counts.other)} · 未知 {countFormat.format(tagStats.counts.unknown)}
+          </p>
+          {(tagStats.coverage.pending > 0 || tagStats.coverage.errors > 0) && <p className="mt-1 text-[11px] text-lx-muted">
+            {tagStats.coverage.pending > 0 && `后台正在统计 ${countFormat.format(tagStats.coverage.cached)}/${countFormat.format(tagStats.coverage.snapshots)} 个分片`}
+            {tagStats.coverage.pending > 0 && tagStats.coverage.errors > 0 && ' · '}
+            {tagStats.coverage.errors > 0 && `${countFormat.format(tagStats.coverage.errors)} 个分片统计失败`}
+          </p>}
+        </>}
+      </div>
       {selected.entries.length === 0 ? <p className="py-4 text-xs text-lx-muted">该仓库暂无已确认的打标记录。</p> :
         <div className="max-h-96 overflow-auto">
           <table className="w-full border-collapse text-left text-xs">

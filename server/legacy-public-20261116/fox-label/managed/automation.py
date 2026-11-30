@@ -18,7 +18,10 @@ def intent(c, device_id, action, reason="manual"):
 
 
 def reason(c, session, device, state):
-    from scheduling.control import running
+    from scheduling.control import running, upgrade
+    version = upgrade(device)
+    if version:
+        return version["upgrade_message"]
     row = c.execute("SELECT * FROM managed_policy WHERE device_id=?", (device["device_id"],)).fetchone()
     if row and row["desired"] != "running":
         if row['pause_reason']=='limit':
@@ -44,8 +47,8 @@ def reason(c, session, device, state):
 
 
 def arrange(c, dispatch, session, device, state, cfg, caps, now):
-    from scheduling.control import running
-    if not running(c):
+    from scheduling.control import running, upgrade
+    if not running(c) or upgrade(device):
         return reason(c, session, device, state)
     row = c.execute("SELECT desired FROM managed_policy WHERE device_id=?", (device["device_id"],)).fetchone()
     if not row or row["desired"] != "running":
@@ -72,12 +75,26 @@ def arrange(c, dispatch, session, device, state, cfg, caps, now):
         if package is None:
             from scheduling.repository_settings import configurations, waiting
             repository_configs = configurations(c)
-            from assignments.preassignment import mismatch
+            from assignments.preassignment import center_controls_model, mismatch
+            from nl_language.user_modes import effective
+            language_policies = {}
+            language_session = {'released': False, 'capabilities': json.dumps(caps)}
             for target in c.execute("SELECT * FROM part_assignments WHERE target_type='user' AND target_id=?", (device['user_id'],)):
-                different = mismatch(dict(target), cfg, target['part'], requirements=repository_configs.get(target['repo']))
+                policy = language_policies.get(target['repo'])
+                if target['part'] == 'nl' and policy is None:
+                    policy = effective(c, target['repo'], device['user_id'])
+                    language_policies[target['repo']] = policy
+                center_model = target['part'] == 'nl' and center_controls_model(policy, language_session)
+                different = mismatch(dict(target), cfg, target['part'],
+                                     requirements=repository_configs.get(target['repo']),
+                                     center_plan_controls_model=center_model)
                 if different:
                     return '预派任务等待本机配置匹配：' + different + '；请退出托管后调整配置再开始'
-            message = waiting(c, dispatch, device, cfg)
+            message = waiting(c, dispatch, device, cfg, language_session)
+            if message:
+                return message
+            from nl_language.waiting import reason as language_waiting
+            message = language_waiting(c, dispatch, device, session)
             if message:
                 return message
             return reason(c, session, device, state)

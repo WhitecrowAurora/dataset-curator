@@ -5,6 +5,7 @@ import time
 from verification.payload import payload_done
 from source_catalog import store as catalogs
 from . import conflicts, reconciliation
+from .snapshot_rows import iter_rows
 from text_encoding import tokenizer
 
 
@@ -14,7 +15,7 @@ def view(c, repo, pkg, offset=0, conflict_state='all'):
         raise ValueError('分片不存在')
     sha = package['sha256']
     artifact = c.execute('SELECT rows_json,report_json FROM package_artifacts WHERE repo=? AND pkg=? AND source_sha256=?', (repo, pkg, sha)).fetchone()
-    snapshot = dict(rows=json.loads(artifact['rows_json']) if artifact else [],
+    snapshot = dict(rows=iter_rows(artifact['rows_json']) if artifact else [],
                     report=json.loads(artifact['report_json']) if artifact else None)
     source = catalogs.status(c, repo, pkg, sha, package['size'])
     job = c.execute('SELECT * FROM source_jobs WHERE repo=?', (repo,)).fetchone()

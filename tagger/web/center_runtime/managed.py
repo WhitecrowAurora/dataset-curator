@@ -137,7 +137,9 @@ class ManagedSession:
             start_intent, intent_id = self.start_intent, self.intent_id
         if requested:
             body.update(intent=start_intent, intent_id=intent_id)
+        from ...fox_worker import client_version
         body.update({"protocol_version": PROTOCOL_VERSION, "session_id": self.id,
+                     "client_ver": client_version(),
                      "last_seq": last_seq, "state": json.loads(
                          self.center.credentials.redact(json.dumps(runtime))),
                      "released": released or self.restored,

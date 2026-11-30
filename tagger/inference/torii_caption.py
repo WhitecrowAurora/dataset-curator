@@ -11,13 +11,32 @@ def is_torii(model):
 def caption_prompt():
     from ..hair_color.vlm import TORII_PROMPT
     from ..text_encoding.settings import length_instruction
-    return TORII_PROMPT + "\n# Description length:\n" + length_instruction()
+    length_rules = (
+        "\n\n# Torii caption length target:\n"
+        "- Write about 200 generated tokens of actual caption text and never return "
+        "fewer than 100 tokens.\n"
+        "- Count only caption text values, not JSON keys, JSON syntax, or literal `None` "
+        "values. Exclude the watermark field because it is not part of the final caption.\n"
+        "- Use several complete, informative sentences to describe visible subjects, "
+        "their appearance, pose or action, setting, composition, lighting, colours, and "
+        "visual style when clear. Avoid repetition and do not invent details to reach "
+        "the target.\n"
+    )
+    return (TORII_PROMPT + "\n# Description length:\n"
+            + length_instruction() + length_rules)
 
 
 def configure_payload(payload, *, engine=""):
     from ..hair_color.vlm import TORII_SYSTEM
     payload["messages"][0]["content"] = TORII_SYSTEM
-    payload["messages"][1]["content"][-1]["text"] = caption_prompt()
+    user_content = payload["messages"][1]["content"]
+    if isinstance(user_content, list):
+        text_block = next((block for block in reversed(user_content)
+                           if isinstance(block, dict) and block.get("type") == "text"), None)
+        if text_block is not None and not text_block.get("text"):
+            text_block["text"] = caption_prompt()
+    elif not user_content:
+        payload["messages"][1]["content"] = caption_prompt()
     payload.update(stop=["<|im_end|>", "<|endoftext|>"], cache_prompt=False)
     if engine == "llamacpp":
         # 让 chat API 在模型模板之后约束 JSON；全局 grammar 会误约束 assistant 前缀。

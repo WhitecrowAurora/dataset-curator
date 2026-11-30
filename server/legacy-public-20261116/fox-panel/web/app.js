@@ -4468,6 +4468,12 @@ function renderDrawerPackage(pkg) {
     var n = pkg.verification.parts[part];
     row(part.toUpperCase() + " 核验", "成功 " + n.success + " · 排除 " + n.excluded + " · 失败 " + n.failed + " · 缺失 " + n.missing);
   });
+  var tokenStats = pkg.verification && pkg.verification.nl_token_stats;
+  if (tokenStats && tokenStats.count) {
+    row("NL 平均长度", tokenStats.average.toFixed(1) + " token");
+    row("低于 100 token", tokenStats.below_100 + " / " + tokenStats.images + " 张（" + (tokenStats.below_100_ratio * 100).toFixed(2) + "%）");
+    row("短描述重发", "整片占比超过 " + tokenStats.max_short_percent + "% 才触发" + (tokenStats.pending_redo ? "；待重做 " + tokenStats.pending_redo + " 张" : ""));
+  }
   row(T.drawer.f.size, fmtBytes(pkg.size) || T.misc.dash, "is-num");
   var shaDd = row(T.drawer.f.sha, pkg.sha256, "is-mono");
   row(T.drawer.f.owner, pkg.owner);

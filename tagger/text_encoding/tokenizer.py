@@ -62,6 +62,10 @@ class TrainingText:
     def count(self, caption: str, tags=()):
         return len(self.ids(caption, tags))
 
+    def caption_count(self, caption: str):
+        """统计 caption 正文，不套训练模板、不计 tag 或特殊 token。"""
+        return len(self.tokenizer.encode(caption, add_special_tokens=False))
+
     def fit(self, caption: str, tags=(), limit: int | None = None, *, required_prefix: str = ""):
         limit = min(limit or self.spec.max_length, self.spec.max_length)
         if required_prefix and self.count(required_prefix, tags) > limit:
@@ -95,7 +99,8 @@ class TrainingText:
         spec = self.spec.model_dump()
         tokens = self.count(caption, tags)
         return {"tokenizer": str(self.spec.path), "revision": self.spec.revision,
-                "tokens": tokens, "target": self.spec.target_length,
+                "tokens": tokens, "caption_tokens": self.caption_count(caption),
+                "target": self.spec.target_length,
                 "over_target": tokens > self.spec.target_length, "limit": self.spec.max_length,
                 "config_sha256": hashlib.sha256(self.spec.model_dump_json().encode()).hexdigest(),
                 "tokenizer_sha256": self.fingerprint,

@@ -15,8 +15,9 @@ import unicodedata
 ENV_PLAN = "FOXLABEL_NL_LANGUAGE_PLAN"
 ENV_STORE = "FOXLABEL_NL_LANGUAGE_STORE"
 FIELDS = {"version", "repo", "source_sha256", "policy_version", "zh_ratio", "seed"}
-ZH_MODEL = "qwen3vl-8b"
-EN_MODELS = ("torii-gate-0.5", ZH_MODEL, "qwen3vl-8b-abliterated")
+ZH_MODEL = "qwen3vl-8b-abliterated"
+LEGACY_ZH_MODEL = "qwen3vl-8b"
+EN_MODELS = ("torii-gate-0.5", LEGACY_ZH_MODEL, ZH_MODEL)
 HAN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af]")
 QUOTES = re.compile(r'“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"')
 
@@ -35,14 +36,15 @@ def validate(value, *, repo, source_sha256):
     if not isinstance(value, dict):
         raise ValueError("中心 NL 语言计划字段不完整或不受支持")
     version = value.get("version")
-    if type(version) is not int or version not in (1, 2):
+    if type(version) is not int or version not in (1, 2, 3):
         raise ValueError("中心 NL 语言计划版本不受支持")
-    if set(value) != (FIELDS | {"models", "strategy"} if version == 2 else FIELDS):
+    if set(value) != (FIELDS | {"models", "strategy"} if version in (2, 3) else FIELDS):
         raise ValueError("中心 NL 语言计划字段不完整或不受支持")
-    if version == 2:
+    if version in (2, 3):
         models = value["models"]
+        expected_zh_model = LEGACY_ZH_MODEL if version == 2 else ZH_MODEL
         if (not isinstance(models, dict) or set(models) != {"zh", "en"}
-                or models["zh"] != ZH_MODEL or models["en"] not in EN_MODELS):
+                or models["zh"] != expected_zh_model or models["en"] not in EN_MODELS):
             raise ValueError("中心 NL 语言计划指定的模型不受支持")
     if (not isinstance(value["repo"], str) or not value["repo"]
             or value["repo"] != repo
@@ -55,22 +57,29 @@ def validate(value, *, repo, source_sha256):
     ratio = value["zh_ratio"]
     if type(ratio) not in (int, float) or not math.isfinite(ratio) or not 0 <= ratio <= 1:
         raise ValueError("中心 NL 中文比例必须为 0 到 1 之间的有限数值")
-    if version == 2 and (value["strategy"] not in ("image", "package")
-                         or value["strategy"] == "package" and ratio not in (0, 1)):
+    if version in (2, 3) and (value["strategy"] not in ("image", "package")
+                              or value["strategy"] == "package" and ratio not in (0, 1)):
         raise ValueError("中心 NL 语言分配方式无效")
     if not isinstance(value["seed"], str) or not value["seed"] or len(value["seed"]) > 256:
         raise ValueError("中心 NL 语言计划缺少有效种子")
     return dict(value)
 
 
+def store_path(root):
+    return Path(root).resolve() / ".nl-language.sqlite3"
+
+
 def environment(lease, root):
     value = lease.get("nl_language_plan")
-    store = str(Path(root).resolve() / ".nl-language.sqlite3")
+    store = str(store_path(root))
     if value is None:
         # 新图恢复本地规则，已选语言的失败图片仍能从同源账本续做。
-        return {ENV_PLAN: "", ENV_STORE: store}
+        return {ENV_PLAN: "", ENV_STORE: store, "FOXLABEL_NL_LANGUAGE": "", "FOXLABEL_NL_MODEL": ""}
     plan = validate(value, repo=lease.get("repo"), source_sha256=lease.get("sha256"))
-    return {ENV_PLAN: json.dumps(plan, ensure_ascii=False), ENV_STORE: store}
+    language = ('zh' if plan['zh_ratio'] else 'en') if plan.get('strategy') == 'package' else ''
+    return {ENV_PLAN: json.dumps(plan, ensure_ascii=False), ENV_STORE: store,
+            'FOXLABEL_NL_LANGUAGE': language,
+            'FOXLABEL_NL_MODEL': plan['models'][language] if language else ''}
 
 
 def supported_config(config, resolved=None):
@@ -97,22 +106,26 @@ def from_environment():
 
 
 class LanguageChoices:
-    def __init__(self, plan, output, *, scope=None):
+    def __init__(self, plan, output, *, scope=None, store=None):
         self.plan = dict(plan) if plan is not None else None
         self.fixed = ("zh" if plan["zh_ratio"] else "en") if plan and plan.get("strategy") == "package" else ""
         if self.fixed:
             return
         self.scope = (plan["repo"], plan["source_sha256"]) if plan is not None else scope
-        self.path = Path(os.environ.get(ENV_STORE) or Path(output) / ".nl-language.sqlite3")
+        self.path = Path(store or os.environ.get(ENV_STORE) or store_path(output))
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.lock = threading.Lock()
+        query = "SELECT image_id, language FROM choices WHERE repo=? AND source_sha256=?"
+        params = self.scope
+        if plan is not None:
+            query += " AND policy_version=?"
+            params = (*params, plan["policy_version"])
         with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
             db.execute("""CREATE TABLE IF NOT EXISTS choices (
                 repo TEXT NOT NULL, source_sha256 TEXT NOT NULL, image_id TEXT NOT NULL,
                 language TEXT NOT NULL, policy_version INTEGER NOT NULL,
                 PRIMARY KEY (repo, source_sha256, image_id))""")
-            self.saved = dict(db.execute(
-                "SELECT image_id, language FROM choices WHERE repo=? AND source_sha256=?", self.scope))
+            self.saved = dict(db.execute(query, params))
 
     def _draw(self, image_id):
         if self.plan is None:
@@ -140,7 +153,9 @@ class LanguageChoices:
             if self.plan is None:
                 return None
             with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
-                db.execute("INSERT OR IGNORE INTO choices VALUES (?, ?, ?, ?, ?)",
+                db.execute("""INSERT INTO choices VALUES (?, ?, ?, ?, ?)
+                           ON CONFLICT(repo, source_sha256, image_id) DO UPDATE SET
+                           language=excluded.language, policy_version=excluded.policy_version""",
                            (*self.scope, key, self._draw(key), self.plan["policy_version"]))
                 language = db.execute(
                     "SELECT language FROM choices WHERE repo=? AND source_sha256=? AND image_id=?",

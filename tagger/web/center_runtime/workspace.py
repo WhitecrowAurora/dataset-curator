@@ -44,6 +44,8 @@ def router(center):
     center.leases = LeaseControl(center, request)
     from .dispatch_plans import mount as mount_plans
     mount_plans(routes, center, request)
+    from .task_setup import mount as mount_setup
+    mount_setup(routes, center, request)
     @routes.post('/release', status_code=202)
     def release(body:dict):
         try:

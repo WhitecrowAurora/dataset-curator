@@ -15,6 +15,12 @@ RETRY_DELAY = 2
 RETRIES = 3
 
 
+def _report_progress(state, done, total):
+    report = getattr(state, "update_download_progress", None)
+    if report is not None:
+        report(done, total)
+
+
 class DownloadError(Exception):
     pass
 
@@ -51,6 +57,8 @@ def _retry(attempt, rc, error, state, stopped, log):
 
 def stream(url, part, hdr_file, resolve, total, state, log):
     stopped = threading.Event()
+    if part.is_file():
+        _report_progress(state, part.stat().st_size, total)
     for attempt in range(RETRIES + 1):
         if state.stop.is_set():
             raise DownloadError("下载已中断")
@@ -63,7 +71,9 @@ def stream(url, part, hdr_file, resolve, total, state, log):
                     proc.terminate()
                     break
                 if part.exists() and total:
-                    state.done = min(99, int(part.stat().st_size / total * 100))
+                    size = part.stat().st_size
+                    state.done = min(99, int(size / total * 100))
+                    _report_progress(state, size, total)
             rc = proc.wait()
             error = proc.stderr.read().decode(errors="replace")
         if state.stop.is_set():
@@ -71,6 +81,7 @@ def stream(url, part, hdr_file, resolve, total, state, log):
         if rc == 0 and part.exists():
             if total and part.stat().st_size != total:
                 raise DownloadError(f"下载大小不符：期望 {total}，实得 {part.stat().st_size}")
+            _report_progress(state, part.stat().st_size, total)
             return
         _retry(attempt, rc, error, state, stopped, log)
 
@@ -133,6 +144,7 @@ def segments(url, dest, hdr_file, resolve, total, conns, state, source_id, log):
                         proc.terminate()
             got = sum(path.stat().st_size for path in paths if path.exists())
             state.done = min(99, int(got / total * 100))
+            _report_progress(state, got, total)
             time.sleep(0.1)
         for task in tasks:
             task.result()
@@ -149,5 +161,6 @@ def segments(url, dest, hdr_file, resolve, total, conns, state, source_id, log):
                 shutil.copyfileobj(fh, out, 1 << 20)
     if part.stat().st_size != total:
         raise DownloadError(f"拼接后大小不符：期望 {total}，实得 {part.stat().st_size}")
+    _report_progress(state, total, total)
     for path in paths:
         path.unlink(missing_ok=True)

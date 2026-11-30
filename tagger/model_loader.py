@@ -34,6 +34,18 @@ from .runtime.processes import spawn_owned
 DEFAULT_PORT = 8000
 
 
+def _warm_model_files(paths, engine: str) -> None:
+    paths = tuple(paths)
+    if not paths:
+        return
+    from .runtime.model_cache import MODELS
+
+    if MODELS.warm_weights(paths):
+        print(f"[tagger] {engine} 权重已映射并预热到主机内存文件缓存")
+    elif MODELS.enabled:
+        print(f"[tagger] 主机内存余量不足，跳过 {engine} 权重预热")
+
+
 @dataclass(slots=True)
 class ServerHandle:
     process: subprocess.Popen | None
@@ -218,17 +230,34 @@ def build_command(
     return cmd
 
 
-def _probe_version(base_url: str) -> str | None:
+def _version_info(base_url: str) -> dict:
     try:
         # 本机地址不吃系统代理：代理软件常把 127.0.0.1 也接管过去，
         # 结果"服务明明起着却探不到"（见 netutil 的说明）。
         r = httpx.get(f"{base_url}/version", timeout=5,
                       trust_env=trust_env_for(base_url))
         if r.status_code == 200:
-            return r.json().get("version")
+            data = r.json()
+            if isinstance(data, dict):
+                return data
     except (httpx.HTTPError, ValueError):
         pass
-    return None
+    return {}
+
+
+def _probe_version(base_url: str) -> str | None:
+    return _version_info(base_url).get("version")
+
+
+def refresh_native_runtime(handle: ServerHandle) -> None:
+    info = _version_info(handle.base_url)
+    handle.vllm_version = info.get("version")
+    runtime = info.get("runtime")
+    slots = runtime.get("batch_size") if isinstance(runtime, dict) else None
+    if type(slots) is int and 1 <= slots <= (handle.slots or 0):
+        handle.slots = slots
+        handle.profile = replace(handle.profile, max_num_seqs=slots, slots=slots)
+        handle.native_runtime = {**(handle.native_runtime or {}), "batch_size": slots}
 
 
 def probe_version(base_url: str) -> str | None:
@@ -341,10 +370,11 @@ def start_server(
 
     if resolved == "native":
         from .inference.qwen3vl.runtime import build_command as native_command
-        from .inference.qwen3vl.runtime import check_environment, specification
+        from .inference.qwen3vl.runtime import check_environment, specification, weight_paths
 
         check_environment()
         spec = specification(profile, slots=slots_override, served_name=served_name or "tagger")
+        _warm_model_files(weight_paths(spec), "Qwen3-VL")
         field = "quantized_path" if profile.precision == "w4a16" else "path"
         profile = replace(profile, model=replace(profile.model, **{field: spec["model_dir"]}),
                           max_num_seqs=spec["batch_size"], slots=spec["batch_size"], max_num_batched_tokens=0)
@@ -362,6 +392,7 @@ def start_server(
 
         nl_engine.check_engine(resolved)
         gguf, mmproj = nl_engine.resolve_weights(profile)
+        _warm_model_files((gguf, mmproj), "GGUF NL")
         cmd = nl_engine.build_command(
             profile, port=port, served_name=served_name or "tagger",
             gguf=gguf, mmproj=mmproj,
@@ -459,7 +490,10 @@ def start_server(
 
     # llama-server 没有 /version，_probe_version 会返回 None；版本号由
     # 调用方（网页/CLI）用 nl_engine.probe_version 走 /props 补，口径不同。
-    handle.vllm_version = _probe_version(base_url)
+    if resolved == "native":
+        refresh_native_runtime(handle)
+    else:
+        handle.vllm_version = _probe_version(base_url)
     print(f"[tagger] 就绪: {base_url}  engine={resolved}  "
           f"version={handle.vllm_version or 'unknown'}")
     return handle

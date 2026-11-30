@@ -40,16 +40,30 @@ def requirements(value, mode):
     return {key: merged[key] for key in fields if key in value and merged[key] not in ('', 0)}
 
 
-def mismatch(target, current, part, allow_tuning=None, requirements=None):
+def mismatch(target, current, part, allow_tuning=None, requirements=None,
+             center_plan_controls_model=False, external_nl_model=None):
     expected = {**json.loads(target.get('config') or '{}'), **(requirements or {})}
     fields = TAG_FIELDS if part == 'tag' else NL_FIELDS
-    different = [key for key in fields if key not in ('concurrency', 'tag_batch')
-                 and key in expected and current.get(key) != expected[key]
-                 and not (allow_tuning or {}).get(key,False)]
+    different = []
+    for key in fields:
+        if key in ('concurrency', 'tag_batch') or key not in expected:
+            continue
+        if external_nl_model is not None and key in ('inference_source', 'nl_engine', 'nl_precision'):
+            continue
+        actual = external_nl_model if key == 'nl_model' and external_nl_model is not None else current.get(key)
+        if (actual != expected[key]
+                and not (key == 'nl_model' and external_nl_model is None and center_plan_controls_model)
+                and not (allow_tuning or {}).get(key, False)):
+            different.append(key)
     labels = dict(tag_backend='TAG 模型', tag_precision='TAG 精度', tag_batch='TAG 批大小',
                   inference_source='NL 推理方式', nl_engine='NL 引擎', nl_model='NL 模型',
                   nl_precision='NL 精度', concurrency='NL 并发')
     return '、'.join(labels[key] for key in different)
+
+
+def center_controls_model(policy, session, models=None):
+    from nl_language.allocation import policy_models, required_policy, supports_models
+    return required_policy(policy) and supports_models(session, models or policy_models(policy))
 
 
 def assign(c, dispatch, body, actor):
@@ -158,7 +172,7 @@ def states(c, dispatch, assignments):
     from managed.store import ONLINE_SECONDS
     now = time.time()
     devices = [dict(row) for row in c.execute('SELECT d.*,s.last_seen managed_seen,s.released,s.config managed_config,'
-        'p.desired,p.pause_reason FROM devices d LEFT JOIN managed_devices m USING(device_id)'
+        's.capabilities managed_capabilities,p.desired,p.pause_reason FROM devices d LEFT JOIN managed_devices m USING(device_id)'
         ' LEFT JOIN managed_sessions s USING(session_id) LEFT JOIN managed_policy p USING(device_id)')]
     from scheduling.policies import repo_order
     online_users = {}
@@ -167,14 +181,22 @@ def states(c, dispatch, assignments):
                 or not device['managed_seen'] or device['released'] or now-device['managed_seen'] > ONLINE_SECONDS):
             continue
         device['configuration'] = json.loads(device['managed_config'] or '{}')
+        device['capabilities'] = json.loads(device['managed_capabilities'] or '{}')
+        device['language_session'] = {'released': device['released'],
+                                      'capabilities': device['managed_capabilities'] or '{}'}
         device['permitted'] = set(repo_order(c, device, dispatch.workspace_of(c, device)))
         online_users.setdefault(device['user_id'], []).append(device)
     result = {}
     from scheduling.repository_settings import configurations
     repository_configs = configurations(c)
+    from nl_language.user_modes import effective
+    language_policies = {}
     for target in assignments:
         if target['target_type'] != 'user':
             continue
+        policy_key = target['repo'], target['target_id']
+        if target['part'] == 'nl' and policy_key not in language_policies:
+            language_policies[policy_key] = effective(c, target['repo'], target['target_id'])
         key = target['repo'], target['pkg'], target['part']
         online = [d for d in online_users.get(target['target_id'], ())
                   if target['part'] in (dispatch._wanted_parts(d) or dispatch.PARTS)]
@@ -184,7 +206,10 @@ def states(c, dispatch, assignments):
             message = '成员已暂停，等待恢复'
         else:
             ready = [d for d in online if d['desired'] == 'running'
-                     and not mismatch(target, d['configuration'], target['part'], requirements=repository_configs.get(target['repo']))
+                     and not mismatch(target, d['configuration'], target['part'],
+                                      requirements=repository_configs.get(target['repo']),
+                                      center_plan_controls_model=target['part'] == 'nl' and center_controls_model(
+                                          language_policies[policy_key], d['language_session']))
                      and target['repo'] in d['permitted']]
             message = '待设备领取' if ready else '待符合模型配置及仓库许可的设备'
         result[key] = message

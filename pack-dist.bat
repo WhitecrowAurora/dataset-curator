@@ -8,11 +8,13 @@ rem  models\ is 42GB and work\ run\ node_modules are junk for the receiver, and
 rem  a blacklist would need updating every time one of those grows a new folder.
 rem
 rem  Requires Python to generate the standalone worker (env\python preferred).
+rem  Default also builds UI/desktop with Node.js and .NET SDK; -NoBuild reuses them.
 rem  Usage:
 rem    pack-dist.bat                    zip without env\python (~60MB)
 rem    pack-dist.bat -WithEnv           zip with a pruned env\python
 rem    pack-dist.bat -WithLlama         include runtime\llama.cpp (~743MB)
 rem    pack-dist.bat -NoTests           skip tests\ (smaller, no self-check)
+rem    pack-dist.bat -NoBuild           reuse existing UI and desktop builds
 rem    pack-dist.bat -Out D:\x.zip      explicit output path
 rem
 rem  Why llama.cpp is NOT included by default: it is downloaded by install.bat
@@ -41,6 +43,7 @@ set "ROOT=%CD%"
 set "WITHENV=0"
 set "WITHLLAMA=0"
 set "TESTS=1"
+set "NOBUILD=0"
 set "OUT="
 
 :parse
@@ -57,6 +60,11 @@ if /i "%~1"=="-WithLlama" (
 )
 if /i "%~1"=="-NoTests" (
     set "TESTS=0"
+    shift
+    goto parse
+)
+if /i "%~1"=="-NoBuild" (
+    set "NOBUILD=1"
     shift
     goto parse
 )
@@ -91,6 +99,15 @@ if not exist "%ROOT%\tagger\cli.py" (
 if not exist "%ROOT%\install.bat" (
     echo [ERROR] install.bat missing - that file is what the receiver runs.
     exit /b 1
+)
+rem A release must contain the current UI and desktop sources. Python-only
+rem updates may explicitly reuse previously built assets with -NoBuild.
+if "%NOBUILD%"=="0" (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\desktop\build.ps1" -SingleFile -SelfContained
+    if errorlevel 1 (
+        echo [ERROR] building release assets failed. No package was created.
+        exit /b 1
+    )
 )
 rem No UI dist means the receiver gets a blank "frontend not built" page, and
 rem they probably have no Node to build it with. Stop instead of shipping that.
@@ -352,7 +369,11 @@ echo    pack-dist.bat                    zip without env\python (~60MB)
 echo    pack-dist.bat -WithEnv           zip with a pruned env\python
 echo    pack-dist.bat -WithLlama         include runtime\llama.cpp (~743MB)
 echo    pack-dist.bat -NoTests           skip tests\
+echo    pack-dist.bat -NoBuild           reuse existing UI and desktop builds
 echo    pack-dist.bat -Out D:\x.zip      explicit output path
+echo.
+echo  Default builds the Web UI and desktop shell first ^(Node.js and .NET SDK required^).
+echo  For Python-only updates, use -NoBuild after verifying the existing builds.
 echo.
 echo   Always included: vendor\llama-convert (GGUF convert script, ~2MB)
 echo                    prompt\ (NL prompt presets, one .json per preset)

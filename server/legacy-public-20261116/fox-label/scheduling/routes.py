@@ -27,6 +27,13 @@ def write(store, dispatch, body, actor):
     with store._write_lock:
         c = store.conn()
         try:
+            if isinstance(body, dict) and body.get('action') == 'nl_user_mode':
+                from nl_language.user_modes import update
+                with dispatch._Tx(c):
+                    result = update(c, body, actor)
+                    store.event(c, 'nl_user_mode', None, None, actor,
+                                'user=' + body['user_id'] + '; mode=' + body['mode'])
+                    return result
             if isinstance(body, dict) and body.get('action') == 'repository_settings':
                 from .repository_settings import update
                 with dispatch._Tx(c):

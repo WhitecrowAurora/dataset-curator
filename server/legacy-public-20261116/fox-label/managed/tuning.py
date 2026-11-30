@@ -29,4 +29,5 @@ def confirmed(c, session, seq, old, new):
                          " AND seq<=? AND status='applied' ORDER BY seq", (session, seq)):
         expected.update(json.loads(row["config"]))
     if expected != new:
-        raise ManagedError("执行配置变化没有对应的已确认调整指令，请先退出托管", 409)
+        changed = '、'.join(sorted(key for key in expected.keys() | new.keys() if expected.get(key) != new.get(key)))
+        raise ManagedError("执行配置变化没有对应的已确认调整指令（" + changed + "），请先退出托管", 409)

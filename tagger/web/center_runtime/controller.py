@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import threading
 import time
+from pathlib import Path
 
 from .config import execution_config
 from .inference import Cancelled, InferenceRuntime, options, resolve_nl_profile
@@ -35,7 +36,8 @@ class Controller:
 
     @property
     def working(self):
-        return self.preparing or self.stopping or self.center.running or bool(getattr(self.center, '_next_spawn', 0)) or self.center.history.running
+        return (self.preparing or self.stopping or self.center.running or bool(getattr(self.center, '_next_spawn', 0))
+                or self.center.history.running or bool(getattr(self.center, 'task_setup', None) and self.center.task_setup.running))
 
     def phase(self, status, message=""):
         with self.lock:
@@ -295,10 +297,37 @@ class Controller:
                                                     for x in catalog["nl_models"]]}
                 self._capabilities_at = time.monotonic()
             from ...center_runtime.nl_language import supported_config
-            from ...center_runtime.nl_execution import supported as lease_execution
+            from ...center_runtime.nl_execution import model_preferences, supported as lease_execution
             config = self.center.config()
             self._capabilities["nl_language_plan_v1"] = supported_config(config, self.resolved)
-            self._capabilities["nl_language_plan_v2"] = lease_execution(config) and "llamacpp" in self._capabilities["engines"]
+            engine = config.get("nl_engine")
+            language_models = (
+                lease_execution(config) and engine in ("llamacpp", "native")
+                and engine in self._capabilities["engines"])
+            self._capabilities["nl_language_plan_v2"] = language_models
+            self._capabilities["nl_language_plan_v3"] = language_models
+            self._capabilities["nl_language_models"] = model_preferences(config)
+            setup = config.get("task_setup") or {}
+            task_weights = []
+            if isinstance(setup, dict) and setup.get("identity") == self.center.identity_key():
+                for row in setup.get("rows", []):
+                    if (not isinstance(row, dict) or row.get("role") not in ("zh", "en")
+                            or not isinstance(row.get("model"), str) or not row["model"]
+                            or not isinstance(row.get("precision"), str)
+                            or not isinstance(setup.get("repo"), str) or not setup["repo"]
+                            or not isinstance(setup.get("package", ""), str)):
+                        continue
+                    files_ready = all(isinstance(row.get(field), str) and Path(row[field]).is_file()
+                                      for field in ("gguf", "mmproj"))
+                    if (files_ready and config.get("nl_engine") == "native"
+                            and row.get("model") != "torii-gate-0.5"):
+                        metadata = row.get("metadata")
+                        files_ready = isinstance(metadata, str) and Path(metadata).is_dir()
+                    task_weights.append({"repo": setup.get("repo", ""),
+                                         "package": setup.get("package", ""),
+                                         "role": row["role"], "model": row.get("model", ""),
+                                         "precision": row.get("precision", ""), "ready": files_ready})
+            self._capabilities["nl_task_weights"] = task_weights
             state = {"status": self.status, "message": self.message, "error": self.error,
                      "running": self.center.running, "last_rc": self.center._last_rc,
                      "preparing": self.preparing,

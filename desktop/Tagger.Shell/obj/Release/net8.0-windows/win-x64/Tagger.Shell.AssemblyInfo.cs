@@ -13,7 +13,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("Tagger.Shell")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Release")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("0.1.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("0.1.0+5656a910422efbb917f66608c1e656577cac6c8a")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("0.1.0+c0bd884f7589aa7af29427f1e260527a4eaee3a4")]
 [assembly: System.Reflection.AssemblyProductAttribute("Tagger.Shell")]
 [assembly: System.Reflection.AssemblyTitleAttribute("Tagger.Shell")]
 [assembly: System.Reflection.AssemblyVersionAttribute("0.1.0.0")]

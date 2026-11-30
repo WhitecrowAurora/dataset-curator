@@ -117,3 +117,12 @@ Anime-2024Dru768-8M 的 src_shard 是旧来源包，系统用实际分包画师�
 核验状态和修改持久保存在 work/result-review，重启后选择已有核验任务继续。
 下载中断的文件可续传，再点下载即可。核验记录可导出 JSONL，包含原文和修改；
 不会自动回写中心结果或重新运行模型。升级时保留原 work／run／models／configs。
+
+打包发布（维护者）
+------------------
+运行 pack-dist.bat，默认先重新构建 WebUI 和自包含桌面启动器，再生成完整 ZIP。
+构建机需要 Node.js、.NET SDK 和 Python；接收者不需要 Node.js 或 .NET SDK。
+只更新 Python 代码、已确认界面和启动器无需更新时，可用 pack-dist.bat -NoBuild。
+默认不包含本机 Python 环境和 llama.cpp 运行时；接收者先运行 install.bat。
+-WithEnv 包含裁剪后的 Python 环境；-WithLlama 包含已安装的 llama.cpp。
+-Out 可指定 ZIP 路径；-NoTests 省略 tests。模型权重、个人配置和任务数据不进入包。

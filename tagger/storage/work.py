@@ -199,6 +199,26 @@ class WorkIndex:
             self.db.executemany("DELETE FROM claims WHERE image_id=? AND owner=?",
                                 ((str(r["image_id"]), self.owner) for r in rows))
 
+    def publish_replacement(self, path: Path) -> None:
+        """Rebuild one rewritten artifact source without invalidating its other rows."""
+        from ..artifacts import _row_done, iter_artifact_rows
+
+        source = str(path.resolve())
+        st = path.stat()
+        signature = f"{st.st_size}:{st.st_mtime_ns}"
+        version = self.owner
+        with FileLock(self.state / "index.lock"):
+            self._signature_cache.clear()
+            with self.db:
+                self.db.execute("DELETE FROM done WHERE source=? AND version=?", (source, version))
+                for row in iter_artifact_rows(path):
+                    if _row_done(row):
+                        self.db.execute("INSERT OR IGNORE INTO done VALUES(?,?,?)",
+                                        (str(row["image_id"]), source, version))
+                self.db.execute("DELETE FROM done WHERE source=? AND version<>?", (source, version))
+                self.db.execute("INSERT OR REPLACE INTO sources VALUES(?,?,?)",
+                                (source, signature, version))
+
     def owns(self, image_id: str) -> bool:
         return self.db.execute("SELECT 1 FROM claims WHERE image_id=? AND owner=?",
                                (image_id, self.owner)).fetchone() is not None

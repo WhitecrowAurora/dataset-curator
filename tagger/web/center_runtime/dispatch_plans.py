@@ -110,7 +110,7 @@ class DispatchPlans:
     def apply(self, mode, user):
         with self.center.runtime.lock, self.lock:
             if mode not in ('online','offline'):raise ValueError('请选择联网或离线执行')
-            if self.center.runtime.active or self.center.runtime.preparing or self.center.runtime.stopping or self.center.running or self.center.history.running or self.center.offline.running or self.center.leases.running:
+            if self.center.runtime.active or self.center.runtime.working or self.center.offline.running or self.center.leases.running:
                 raise ValueError('请先停止当前执行并等待停止完成，再应用分派')
             pending=self.data['pending']
             if not pending:raise ValueError('没有待应用分派')
@@ -146,10 +146,10 @@ class DispatchPlans:
             else:
                 for key in ('allow_remote_concurrency','allow_remote_tag_batch'):
                     config[key]=self.center.config().get(key,False)
-                self.center.configure(**config,wait=False,parts_pref='',max_packages=0)
-            self.data['applied']={'id':pending['id'],'mode':mode,'user_id':user,'tasks':mine,'config':config,
+                self.center.configure(**config,task_setup={},wait=False,parts_pref='',max_packages=0)
+            self.data['applied']={'id':pending['id'],'mode':mode,'user_id':user,'tasks':mine,'config':config,'server':identity['server'],
                                   'offline_path':str(receipt) if mode=='offline' else ''}
-            self.data['pending']=None;self.save();self.center._board_cache=None
+            self.data['pending']=None;self.save();self.center._board_cache.clear()
             return self.snapshot()
 
     def clear(self):

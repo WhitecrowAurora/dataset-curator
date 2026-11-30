@@ -80,7 +80,7 @@ from .center_runtime.identity import pending_path, read_for_login, saved_path, w
 from .center_runtime.download_segments import plan_path
 from .center_runtime.model_lifecycle import EXIT_RELOAD, recycle
 
-VERSION = "3.4.0"      # 3.4：CDN 选优 + 多连接分段下载 + 预取 prelock；3.3：本机重试 + 长驻不退；3.2：本机自持 secret
+VERSION = "3.4.1"
 
 
 @lru_cache(maxsize=1)
@@ -521,6 +521,8 @@ def cmd_show(args) -> int:
         return EXIT_OK
     print(f"在线状态: 正常（{res.get('status', '?')}，档位 {res.get('tier', '?')}），"
           f"当前派工 {len(res.get('leases') or [])} 个")
+    if res.get("upgrade_message"):
+        print(res["upgrade_message"])
     for l in res.get("leases") or []:
         print(f"  - {l['kind']:7s} {l['repo']}/{l['package']}  剩 {l['expires_in']}s")
     return EXIT_OK
@@ -924,32 +926,61 @@ class Prefetcher(threading.Thread):
     ——finish 申报会带上最终 progress，被预取的百分比顶掉就是假数据。
     """
 
-    def __init__(self, lease: dict, out_dir: Path, cfg: dict) -> None:
+    def __init__(self, lease: dict, out_dir: Path, root_dir: Path, cfg: dict) -> None:
         super().__init__(daemon=True, name="fox-prefetch")
         self.lease = lease
         self.out_dir = out_dir
+        self.root_dir = root_dir
         self.cfg = cfg
         self.state = RunState()
+        self.state.download_progress_path = out_dir / ".fox-prefetch-download-progress.json"
+        self.status_path = self.root_dir / ".fox-prefetch.json"
+        self.started_at = time.time()
         self.error: Exception | None = None
+
+    def _write_status(self, status: str) -> None:
+        from .storage.atomic import write_json
+
+        try:
+            directory = self.out_dir.resolve().relative_to(self.root_dir.resolve())
+            write_json(self.status_path, {
+                "lease_id": self.lease["lease_id"],
+                "repo": self.lease["repo"],
+                "package": self.lease["package"],
+                "directory": str(directory),
+                "status": status,
+                "started_at": self.started_at,
+                "updated_at": time.time(),
+            })
+        except (OSError, ValueError):
+            pass
 
     def run(self) -> None:
         pkg = self.lease["package"]
         from .center_runtime.liveness import Liveness
         live = Liveness(self.cfg, [self.lease], self.state, api)
         live.start()
+        self._write_status("downloading")
+        self.state.update_download_progress(0, int(self.lease.get("size") or 0), force=True)
         log(f"预取下一片 {pkg}（趁当前这片跑活时下好，下一轮直接开工）")
         try:
-            download(self.lease, self.out_dir, self.state, self.cfg)
+            path = download(self.lease, self.out_dir, self.state, self.cfg)
+            size = path.stat().st_size
+            self.state.update_download_progress(size, int(self.lease.get("size") or size), force=True)
         except DownloadError as e:
+            self._write_status("interrupted" if self.state.stop.is_set() else "failed")
             if self.state.stop.is_set():
                 log(f"预取已中断：{pkg}（.part 保留，轮到这片时断点续传）")
             else:
                 log(f"[warn] 预取失败（不影响当前作业，轮到这片时再试）：{e}")
         except FileNotFoundError:
+            self._write_status("failed")
             log("[warn] 预取跳过：找不到 curl")
         except Exception as e:                      # 预取永不拖垮主流程
+            self._write_status("failed")
             log(f"[warn] 预取异常（不影响当前作业）：{e}")
         else:
+            self._write_status("ready")
             log(f"预取完成：{pkg}")
         finally:
             live.finish()
@@ -977,7 +1008,8 @@ def start_prefetch(ahead: dict | None, out_dir: Path, cfg: dict, args) -> Prefet
     if getattr(args, "no_download", False) or getattr(args, "no_prefetch", False):
         return None
     from .center_runtime.artifacts import directory
-    pre = Prefetcher(ahead, directory(out_dir, ahead) if ahead.get("resume_supported") else out_dir, cfg)
+    pre = Prefetcher(ahead, directory(out_dir, ahead) if ahead.get("resume_supported") else out_dir,
+                     out_dir, cfg)
     pre.start()
     return pre
 
@@ -985,8 +1017,7 @@ def start_prefetch(ahead: dict | None, out_dir: Path, cfg: dict, args) -> Prefet
 # ------------------------------------------------------------------ 干活
 
 class RunState:
-    """本地作业状态。申报制下它只服务两处：任务内进度文件解析（tagger 写
-    .fox-progress）和 finish 时的一次性最终进度上报——没有心跳线程读它了。"""
+    """执行进度由心跳和最终申报共同读取。"""
 
     def __init__(self) -> None:
         self.stop = threading.Event()          # 本地要停（Ctrl-C/SIGTERM）
@@ -996,10 +1027,36 @@ class RunState:
         self.total = 0
         self.detail = {}
         self.lock = threading.Lock()
+        self.download_progress_path: Path | None = None
+        self._download_progress_at = 0.0
 
     def progress(self) -> dict:
         with self.lock:
             return {**self.detail, "phase": self.phase, "done": self.done, "total": self.total}
+
+    def update_progress(self, data):
+        with self.lock:
+            self.done = int(data.get("done") or 0)
+            self.total = int(data.get("total") or 0)
+            self.phase = data.get("phase") or self.phase
+            self.detail = data
+
+    def update_download_progress(self, done: int, total: int, *, force=False):
+        now = time.time()
+        with self.lock:
+            if not force and now - self._download_progress_at < 1:
+                return
+            self._download_progress_at = now
+            path = self.download_progress_path
+            if path is None:
+                return
+            payload = {"done_bytes": max(0, int(done)), "total_bytes": max(0, int(total)),
+                       "updated_at": now}
+            try:
+                from .storage.atomic import write_json
+                write_json(path, payload)
+            except OSError:
+                pass
 
 
 # /done 的 stats 会写进服务端的 packages.note（dispatch._finish_impl）。
@@ -1303,7 +1360,7 @@ def declare_finish(cfg: dict, lease_id: str, ok: bool, reason: str,
                 stop.wait(wait)
 
 def run_task(lease: dict, shard: Path, args, state: RunState, out_dir: Path, *,
-             execution=None, language="") -> int:
+             execution=None, language="", language_progress=None) -> int:
     """跑外部命令（tagger / bridge）。--cmd 里可用占位符：
     {shard} {package} {out} {lease}"""
     if not args.cmd:
@@ -1327,14 +1384,14 @@ def run_task(lease: dict, shard: Path, args, state: RunState, out_dir: Path, *,
             f"——派工与能力不符，直接退回不下载（让服务端派给合适的机器）")
         return 1
     parts_arg = ",".join(mine or want)
-    argv = args.cmd.format(shard=str(shard), package=lease["package"],
-                           out=str(out_dir), lease=lease["lease_id"],
-                           parts=parts_arg)
     env = dict(os.environ)
     from .center_runtime.annotation import environment as annotation_environment
     env.update(annotation_environment(lease))
     from .center_runtime.nl_language import environment as language_environment
     env.update(language_environment(lease, Path(args.out) if args.out else out_dir))
+    argv = args.cmd.format(shard=str(shard), package=lease["package"],
+                           out=str(out_dir), lease=lease["lease_id"], parts=parts_arg,
+                           nl_language=env['FOXLABEL_NL_LANGUAGE'], nl_model=env['FOXLABEL_NL_MODEL'])
     if execution is not None:
         from .center_runtime.nl_execution import ENV_CLIENT, ENV_LANGUAGE, client_settings
         env[ENV_CLIENT] = json.dumps({**json.loads(env[ENV_CLIENT]), **client_settings(execution)})
@@ -1347,16 +1404,19 @@ def run_task(lease: dict, shard: Path, args, state: RunState, out_dir: Path, *,
                 # 任务脚本据此关掉另一侧：只补 tag 的机器不该把 NL 模型也拉起来，
                 # 那既花时间又会覆盖别人已经交好的产物。
                 "FOXLABEL_PARTS": parts_arg})
-    with state.lock:
-        state.phase, state.done, state.total = parts_arg or "work", 0, 0
-        state.detail = {}
+    prog = out_dir / ".fox-progress"
+    if language_progress:
+        from .center_runtime.progress import STAGE_PATH_ENV
+        prog = language_progress.stage_path
+        env[STAGE_PATH_ENV] = str(prog.resolve())
+    else:
+        state.update_progress({"phase": parts_arg or "work"})
     log(f"执行：{argv}")
+    t0 = time.time()
     proc = subprocess.Popen(argv, shell=True, env=env, cwd=args.cwd or None,
                             **({"start_new_session": True} if os.name != "nt" else {}))
-    prog = out_dir / ".fox-progress"
-    t0 = time.time()
     try:
-        return _wait_task(proc, prog, state, t0)
+        return _wait_task(proc, prog, state, t0, language_progress, parts_arg, language)
     finally:
         if proc.poll() is None:
             if os.name == "nt":
@@ -1380,16 +1440,16 @@ def run_task(lease: dict, shard: Path, args, state: RunState, out_dir: Path, *,
                 proc.wait(timeout=5)
 
 
-def _wait_task(proc, prog, state, t0):
+def _wait_task(proc, prog, state, t0, language_progress=None, part="", language=""):
     from .center_runtime.progress import read
+    previous = {}
+
     def update():
+        nonlocal previous
         data = read(prog, since=t0)
-        if data:
-            with state.lock:
-                state.done = int(data.get("done") or 0)
-                state.total = int(data.get("total") or 0)
-                state.phase = data.get("phase") or state.phase
-                state.detail = data
+        if data and data != previous:
+            previous = data
+            state.update_progress(language_progress.snapshot(part, language, data) if language_progress else data)
     while proc.poll() is None:
         # 本机停止或管理员回收执行租约时，结束本次命令。
         if state.stop.is_set():
@@ -1426,6 +1486,7 @@ def do_one(cfg: dict, lease: dict, args, state: RunState,
                                           'lease_id': lease['lease_id'], 'repo': lease['repo'],
                                           'package': lease['package'], 'package_index': getattr(state, 'package_index', 1),
                                           'started_at': time.time()})
+    state.download_progress_path = out_dir / '.fox-download-progress.json'
     # 本片是否成功。用可变容器是为了让 finally 能读到——局部变量在下载失败那条
     # 早退路径上还没赋值，直接读会 UnboundLocalError。
     _succeeded = {"v": False}
@@ -1443,15 +1504,12 @@ def do_one(cfg: dict, lease: dict, args, state: RunState,
     try:
         from .center_runtime import nl_execution
         parts = parts_to_do(lease, args)
-        plan = nl_execution.plan_for(lease, parts)
         local_config = os.environ.get(nl_execution.ENV_CONFIG)
-        precisions = None
-        if plan:
-            if not local_config:
-                return False, "本次租约要求客户端按语言加载本机模型", "config", metrics
-            precisions = nl_execution.wait_models(plan, lease, out_dir, state, log)
-            if precisions is None:
-                return False, "等待模型时租约已停止", "", metrics
+        local_config = nl_execution.task_config(json.loads(local_config), lease) if local_config else None
+        plan = nl_execution.plan_for(lease, parts, local_config)
+        if plan and not local_config and plan['strategy'] != 'package':
+            return False, "本次租约要求客户端按语言加载本机模型", "config", metrics
+        precisions = language_progress = on_stage = None
 
         def process():
             if not local_config:
@@ -1459,12 +1517,15 @@ def do_one(cfg: dict, lease: dict, args, state: RunState,
 
             def run(parts, execution, language):
                 return run_task({**lease, "missing_parts": parts, "assigned_parts": parts},
-                                shard, args, state, out_dir, execution=execution, language=language)
+                                shard, args, state, out_dir, execution=execution, language=language,
+                                language_progress=language_progress)
 
-            return nl_execution.execute(json.loads(local_config), plan, precisions, parts, state, run, log)
+            return nl_execution.execute(local_config, plan, precisions, parts, state, run, log,
+                                        zh_runtime=lease.get("nl_zh_runtime"), on_stage=on_stage)
 
         if not args.no_download:
             from .center_runtime.delivery_state import save as save_delivery
+            state.update_download_progress(0, int(lease.get("size") or 0), force=True)
             save_delivery(out_dir, lease, 'downloading')
             err: DownloadError | None = None
             for attempt in range(retries + 1):
@@ -1487,6 +1548,8 @@ def do_one(cfg: dict, lease: dict, args, state: RunState,
                 save_delivery(out_dir, lease, 'download_failed', error=detail)
                 return (False, detail, classify_fail(detail),
                         {**_dl_stats(lease), "retries": dl_retries})
+            downloaded = shard.stat().st_size if shard.is_file() else int(lease.get("size") or 0)
+            state.update_download_progress(downloaded, int(lease.get("size") or downloaded), force=True)
             # 本片已落地、命令还没起：正是开预取的时机（不与本片的下载抢带宽）。
             metrics.update(_dl_stats(lease))
             pre = start_prefetch(ahead, Path(args.out) if args.out else Path.cwd() / 'fox-work', cfg, args)
@@ -1496,9 +1559,26 @@ def do_one(cfg: dict, lease: dict, args, state: RunState,
         t_task = time.time()
         from .center_runtime.artist import prepare as prepare_artist
         prepare_artist(cfg, lease, out_dir)
+        image_ids = None
         if lease.get("resume_supported"):
             from .center_runtime.artifacts import resume
-            resume(cfg, lease, out_dir, shard)
+            image_ids = resume(cfg, lease, out_dir, shard)
+        if plan and local_config:
+            from .center_runtime.progress import LanguageProgress
+            from .verification.source import source_ids
+            if image_ids is None:
+                image_ids = source_ids(shard)
+            routes, skipped = nl_execution.lease_routes(plan, Path(args.out) if args.out else out_dir,
+                                                        out_dir, lease["package"], image_ids)
+            log(nl_execution.route_summary(plan, routes, skipped))
+            precisions = nl_execution.wait_models(plan, lease, out_dir, state, log, local_config, routes)
+            if precisions is None:
+                return False, "等待模型时租约已停止", "", metrics
+            language_progress = LanguageProgress(out_dir, len(image_ids), routes, skipped,
+                                                 tag="tag" in parts, models=plan.get("models"))
+
+            def on_stage(part, language):
+                state.update_progress(language_progress.snapshot(part, language))
         rc = process()
         attempt = 0
         while rc != 0 and attempt < retries:
@@ -1599,6 +1679,15 @@ def parts_to_do(lease: dict, args) -> list[str]:
     return [k for k in wanted_parts(lease) if k in local_caps(getattr(args, "parts", None))]
 
 
+def parts_to_verify(lease: dict, args) -> list[str]:
+    """按获派分项复核；旧服务端未提供分项时才回退到本机能力。"""
+    assigned = lease.get("assigned_parts")
+    if isinstance(assigned, list):
+        return [part for part in PARTS if part in assigned]
+    wanted = wanted_parts(lease)
+    return parts_to_do(lease, args) or wanted or sorted(local_caps(getattr(args, "parts", None)))
+
+
 def parts_declare(lease: dict, ok: bool, args=None) -> dict:
     """finish 时申报的分项结果（SPEC-parts §4）。
 
@@ -1659,6 +1748,7 @@ def _claim(cfg: dict) -> list[dict]:
     # 顺带把这台机器已有的产出报上去，服务端会优先把同一片派回来；
     # hw（SPEC-link §1.1）是可选追加字段，收集失败降级为不报，不阻塞握手。
     body = {"client_ver": client_version(), "local_pkgs": cfg.get("have") or []}
+    body['nl_package_plan_v3'] = bool(cfg.get('nl_package_plan_v3', False))
     hw = sanitize_hw(collect_hw(cfg))
     if hw is not None:
         body["hw"] = hw
@@ -1692,12 +1782,17 @@ def _claim(cfg: dict) -> list[dict]:
         # 本机本来就有：不覆写。老服务端可能回另一把，留个痕迹方便排查
         log(f"[warn] 服务端回了另一把 secret，本机保留原有的不覆写（{CONFIG}）")
     log(f"身份 {cfg['user_id']} / 设备 {cfg['device_id']}　服务端 {cfg.get('server_id')}")
+    if hs.get("upgrade_message"):
+        log(hs["upgrade_message"])
     return hs.get("leases") or []
 
 
 def cmd_run(args) -> int:
     global DL_CONNS, DL_CDN_PROBE
     cfg = load_cfg()
+    cfg['nl_package_plan_v3'] = bool(getattr(args, 'nl_package_plan', False))
+    if cfg['nl_package_plan_v3'] and not args.cmd:
+        die(EXIT_USAGE, '--nl-package-plan 需要用 --cmd 指定可按语言和模型执行的命令')
     # --parts 只影响"这轮申报意愿"，不写回配置：同一台机器今天做 NL、
     # 明天有空做 tag，不该被一次命令永久钉死。
     pref = getattr(args, "parts", None)
@@ -1846,13 +1941,20 @@ def _run_loop(cfg: dict, args, out_dir: Path,
             except KeyboardInterrupt:
                 # 把 active 纳入停止收尾；WebUI 保留，独立 CLI 归还。
                 held.append(active)
-                if getattr(args, "auto_upload", False) and active.get("resume_supported") and state.source_ready:
-                    from .center_delivery import deliver
-                    from .center_runtime.artifacts import directory
-                    try:
-                        deliver(cfg, active, directory(out_dir, active), budget=45)
-                    except Exception as exc:
-                        log(f"[warn] 中断回传未完成：{exc}；本机产物保留")
+                if getattr(args, "auto_upload", False) and state.source_ready:
+                    from .center_delivery import deliver, local_incomplete_detail, review_local_completion
+                    local_report, missing, inspection = review_local_completion(
+                        active, actual_out, parts_to_verify(active, args))
+                    if missing:
+                        detail = local_incomplete_detail(local_report, missing)
+                        from .center_runtime.delivery_state import save
+                        save(actual_out, active, 'incomplete', error=detail, report=local_report)
+                        log(f"[X] {detail}；中断收尾暂停回传，产物与租约保留")
+                    else:
+                        try:
+                            deliver(cfg, active, actual_out, budget=45, inspection=inspection)
+                        except Exception as exc:
+                            log(f"[warn] 中断回传未完成：{exc}；本机产物保留")
                 raise
             except Exception as exc:
                 from .blob_client import BlobClientError
@@ -1886,25 +1988,47 @@ def _run_loop(cfg: dict, args, out_dir: Path,
                             f"完整清单留在本机 skipped.jsonl / excused.jsonl")
             try:
                 local_report = None
+                local_review_report = None
+                local_inspection = None
+                assigned_parts = parts_to_verify(active, args)
+                if getattr(args, 'auto_upload', False) and state.source_ready:
+                    from .center_delivery import local_incomplete_detail, review_local_completion
+                    local_review_report, missing, local_inspection = review_local_completion(
+                        active, actual_out, assigned_parts)
+                    if missing:
+                        detail = local_incomplete_detail(local_review_report, missing)
+                        from .center_runtime.delivery_state import save
+                        save(actual_out, active, 'incomplete', error=detail, report=local_review_report)
+                        log(f"[X] {detail}；暂停自动回传，当前租约与本地产物保留，完成剩余标注后可续作")
+                        return EXIT_TASK
                 if ok and os.environ.get('FOXLABEL_LOCAL_COMPLETE') == '1':
-                    from .center_runtime.artifacts import inspect
-                    _, digest, _, _, _, local_report = inspect(active,actual_out)
-                    local_report = {**local_report,'source_sha256':digest}
-                    if not set(parts_to_do(active,args)).issubset(local_report['complete_parts']):
-                        log('[X] 本地产物仍有失败、漏项或冲突；当前租约与产物保留，重新开始可续做')
+                    if local_review_report is None:
+                        from .center_delivery import local_incomplete_detail, review_local_completion
+                        local_review_report, missing, local_inspection = review_local_completion(
+                            active, actual_out, assigned_parts)
+                    else:
+                        missing = [part for part in assigned_parts
+                                   if part not in local_review_report.get('complete_parts', [])]
+                    local_report = local_review_report
+                    if missing:
+                        detail = local_incomplete_detail(local_review_report, missing)
+                        log(f'[X] {detail}；当前租约与产物保留，重新开始可续做')
                         return EXIT_TASK
                 if getattr(args, "auto_upload", False) and (ok or active.get("resume_supported") and state.source_ready):
-                    from .center_delivery import deliver_with_retry, incomplete_detail, partially_labeled
+                    from .center_delivery import deliver_with_retry, incomplete_detail, partially_labeled, requested_retry
 
                     try:
                         policy = 'ignore' if os.environ.get('FOXLABEL_IGNORE_ARTIST_CONFLICTS') == '1' else 'pause'
-                        report = deliver_with_retry(cfg, active, actual_out, state.stop, artist_policy=policy, log=log)
+                        report = deliver_with_retry(cfg, active, actual_out, state.stop, artist_policy=policy,
+                                                    log=log, inspection=local_inspection)
                         review = (report or {}).get('artist_reinject') or {}
                         if review.get('image_ids'):
                             log('[画师冲突] 已保留原文：' + '、'.join(review['image_ids']))
                         if report and (incomplete := incomplete_detail(report, parts_to_do(active, args))):
-                            continue_partial = (ok and os.environ.get('FOXLABEL_ARTIST_CONFLICT_POLICY') == 'force'
-                                                and partially_labeled(report, parts_to_do(active, args)))
+                            assigned = parts_to_do(active, args)
+                            continue_partial = (ok and (requested_retry(report, assigned)
+                                or (os.environ.get('FOXLABEL_ARTIST_CONFLICT_POLICY') == 'force'
+                                    and partially_labeled(report, assigned))))
                             ok, detail, fail_kind = False, incomplete, "incomplete"
                     except Exception as e:
                         # 不关闭 active；重启后续接并补传，预锁仍由外层归还。
@@ -1938,6 +2062,8 @@ def _run_loop(cfg: dict, args, out_dir: Path,
                     return EXIT_LEASE
                 die(EXIT_USAGE, f"申报失败：{e}")
         # declare_finish 内部已把网络故障重试到成功；到这里申报一定已落账。
+        if res.get("upgrade_message"):
+            log(res["upgrade_message"])
 
         if not ok:
             if getattr(args, 'auto_upload', False) and report:
@@ -2038,7 +2164,9 @@ def main() -> int:
                         "只做一项时服务端会把缺这一项的片优先派给你，交付后另一项"
                         "仍记在账上等别人补。不写 = 都做（老口径）")
     a.add_argument("--cmd", default=None,
-                   help="干活的命令模板，可用 {shard} {package} {out} {lease} {parts}")
+                   help="干活的命令模板，可用 {shard} {package} {out} {lease} {parts} {nl_language} {nl_model}")
+    a.add_argument('--nl-package-plan', action='store_true',
+                   help='申报支持中心整包语言计划；命令须按 FOXLABEL_NL_LANGUAGE / FOXLABEL_NL_MODEL 执行')
     a.add_argument("--cwd", default=None, help="命令的工作目录")
     a.add_argument("--note", default=None, help="提交时的备注（随 finish 申报带给服务端）")
     a.set_defaults(func=cmd_run)

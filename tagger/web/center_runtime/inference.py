@@ -7,7 +7,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from ...config import ConfigError, DEFAULT_TIERS, load_tier_table, resolve_profile
-from ...hardware import visible_gpus
+from ...hardware import free_vram_gb, visible_gpus
 from ... import nl_engine
 from .. import models, downloads
 from ..gpu_start import GPU_START_LOCK
@@ -16,6 +16,10 @@ from ..vllm_service import VLLM
 
 class Cancelled(RuntimeError):
     pass
+
+
+class ServiceStartError(ConfigError):
+    """模型服务已进入启动阶段，但没有成功就绪，可在中心切换流程中重试。"""
 
 
 def resolve_nl_profile(cfg, gpus):
@@ -74,6 +78,7 @@ class InferenceRuntime:
         self.quantizer = None
         self.local_required = False
         self.service_started: float | None = None
+        self.verify_only = False
 
     def _wait(self, cancel, snapshot, label):
         while True:
@@ -83,8 +88,11 @@ class InferenceRuntime:
             status = state.get("status")
             if status in ("done", "ready"):
                 return state
-            if status in ("error", "failed", "canceled", "stopped"):
-                raise ConfigError(f"{label}失败：{state.get('message') or state.get('error') or status}")
+            if status in ("error", "failed", "canceled", "cancelled", "stopped"):
+                error = f"{label}失败：{state.get('message') or state.get('error') or status}"
+                if label == "NL 服务启动":
+                    raise ServiceStartError(error)
+                raise ConfigError(error)
             if cancel.wait(0.5):
                 raise Cancelled("已停止准备")
 
@@ -156,26 +164,36 @@ class InferenceRuntime:
         elif self.local_required:
             profile, idx, gpu = resolve_nl_profile(cfg, gpus)
             cfg["nl_model"] = profile.model.key
-            self._prepare_weights(cfg, profile, token, cancel)
-            profile, idx, gpu = resolve_nl_profile(cfg, gpus)
+            binding = cfg.get("weight_binding")
+            if binding:
+                profile = nl_engine.bound_profile(profile, binding)
+                nl_engine.resolve_weights(profile)
+            else:
+                self._prepare_weights(cfg, profile, token, cancel)
+                profile, idx, gpu = resolve_nl_profile(cfg, gpus)
             # 同卡为分类模型预留显存；只调整并发与资源，不改变精度。
             if cfg["tag_device"] == "auto" and cfg["mode"] == "both":
                 other = next((i for i in range(len(gpus)) if i != idx), None)
                 cfg["tag_device"] = f"cuda:{other if other is not None else idx}" if gpus else "cpu"
             same_card = gpu is not None and cfg["mode"] == "both" and cfg["tag_backend"] != "none" and cfg["tag_device"] == f"cuda:{idx}"
             seqs = cfg["concurrency"]
-            if not seqs:
-                if cfg["nl_engine"] == "llamacpp":
-                    budget = (gpu.vram_gb if gpu is not None else 0) * (cfg["gpu_mem"] or (0.8 if same_card else 0.9))
-                    plan_profile = dataclasses.replace(profile, slots=0)
-                    automatic = nl_engine.slot_plan(plan_profile, budget)[0]
-                    gguf, mmproj = nl_engine.resolve_weights(plan_profile)
-                    weights_gb = (gguf.stat().st_size + (mmproj.stat().st_size if mmproj else 0)) / 1024**3
-                    per_slot_gb = nl_engine.kv_bytes_per_slot(profile) / 1024**3
-                    fitting = int(max(0, budget - weights_gb - 1) / per_slot_gb)
-                    seqs = max(1, min(automatic, fitting))
-                else:
-                    seqs = min(64, profile.max_num_seqs)
+            auto_concurrency = cfg.get("auto_nl_concurrency", False)
+            if auto_concurrency and gpu is None:
+                seqs = 1
+            elif cfg["nl_engine"] == "llamacpp" and (not seqs or auto_concurrency):
+                budget = (gpu.vram_gb if gpu is not None else 0) * (cfg["gpu_mem"] or (0.8 if same_card else 0.9))
+                if auto_concurrency:
+                    free = free_vram_gb(gpu.index)
+                    if free is not None:
+                        budget = min(budget, free)
+                automatic, ctx, kv_type = nl_engine.slot_plan(dataclasses.replace(profile, slots=0), budget)
+                gguf, mmproj = nl_engine.resolve_weights(profile)
+                weights_gb = (gguf.stat().st_size + (mmproj.stat().st_size if mmproj else 0)) / 1024**3
+                per_slot_gb = nl_engine.kv_bytes_per_slot(profile, ctx, kv_type) / 1024**3
+                fitting = int(max(0, budget - weights_gb - 1) / per_slot_gb)
+                seqs = max(1, min(seqs or automatic, automatic, fitting))
+            elif not seqs or auto_concurrency:
+                seqs = min(64, seqs or profile.max_num_seqs)
             cfg["concurrency"] = seqs
             cfg["gpu_mem"] = cfg["gpu_mem"] or min(profile.gpu_memory_utilization, 0.8 if same_card else 0.9)
             if cfg["nl_engine"] == "native":
@@ -190,10 +208,14 @@ class InferenceRuntime:
                 opts["device"] = cfg["nl_device"]
             if cfg.get('max_model_len'):
                 opts['max_model_len'] = cfg['max_model_len']
+            if binding:
+                opts["gguf_files"] = {k: binding[k] for k in ("gguf", "mmproj")}
             if cfg["nl_engine"] in ("vllm", "native"):
                 path = (profile.weights_path if cfg["nl_precision"] == "w4a16"
                         else models._entry("vlm", cfg["nl_model"])["local_abs"])
                 local = Path(path)
+                if binding and binding.get("metadata"):
+                    local = Path(binding["metadata"])
                 opts["model_path"] = str((local if local.is_absolute() else downloads.ROOT / local).resolve())
             self._start_service(cfg, opts, cancel)
         elif cfg["mode"] != "tag":
@@ -231,6 +253,9 @@ class InferenceRuntime:
         if not plan["ok"]:
             raise ConfigError(plan["error"])
         item = torii_service.model_entry()
+        binding = cfg.get("weight_binding")
+        if binding:
+            item = {**item, "ready": True, "model_path": binding["gguf"]}
         if not item["ready"]:
             configured = Path(item["configured_path"])
             configured = configured if configured.is_absolute() else downloads.ROOT / configured
@@ -274,6 +299,10 @@ class InferenceRuntime:
                 state = VLLM.snapshot()
             if state["status"] in ("starting", "ready"):
                 matches = state["port"] == port and all(state["overrides"].get(k) == v for k, v in opts.items())
+                if self.verify_only and self.owned_started != state["started"]:
+                    if matches and state["status"] == "ready":
+                        return
+                    raise ConfigError("已有独立 NL 服务，请先停止，再验证本次任务模型")
                 if not matches and self.owned_started != state["started"]:
                     raise ConfigError("本机已有不同配置的模型服务，请先停止或选择使用已有服务")
                 self.owned_started = state["started"]

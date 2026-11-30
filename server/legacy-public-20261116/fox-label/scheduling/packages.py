@@ -39,6 +39,9 @@ def page(c, dispatch, device=None, ws_id=None, offset=0):
         from managed.store import current
         session = current(c, device['device_id'])
         configuration = json.loads(session['config']) if session else {}
+        from nl_language.user_modes import effective
+        language_policies = {}
+        language_stats = {}
     from delivery.conflicts import blocked
     for key, parts in blocked(c).items():
         busy.setdefault(key, set()).update(parts)
@@ -63,8 +66,45 @@ def page(c, dispatch, device=None, ws_id=None, offset=0):
                                q['device_id'] if q else None, only_assigned=r['repo'] in assigned_repos)
             from assignments.preassignment import mismatch
             targets = {a['part']: a for a in assignments}
+            from assignments.preassignment import center_controls_model
+            center_model = False
+            external_nl_model = None
+            model_requirements = None
+            if 'nl' in free:
+                policy = language_policies.get(r['repo'])
+                if policy is None:
+                    policy = effective(c, r['repo'], device['user_id'])
+                    language_policies[r['repo']] = policy
+                from nl_language.allocation import (compatible, estimate, external_package_model,
+                                                    package_ratio, package_seed, policy_models,
+                                                    required_models, required_policy)
+                if required_policy(policy):
+                    stats = language_stats.get(r['repo'])
+                    if stats is None:
+                        from nl_language.statistics import summary
+                        stats = language_stats[r['repo']] = summary(c, r['repo'])
+                    if policy['strategy'] == 'package':
+                        count, _, _ = estimate(c, item, stats)
+                        ratio = package_ratio(c, item, policy['target_zh_ratio'],
+                                              package_seed(item), stats=stats, count=count)
+                        supported = compatible(c, device, session, item, policy,
+                                               package_ratio_value=ratio)
+                    else:
+                        ratio = stats['next_zh_ratio']
+                        supported = compatible(c, device, session, item, policy,
+                                               image_ratio=ratio)
+                    model_requirements = required_models(policy_models(policy), ratio)
+                    if not supported:
+                        free = [part for part in free if part != 'nl']
+                    elif policy['strategy'] == 'package':
+                        external_nl_model = external_package_model(
+                            device, dict(version=3, strategy='package', zh_ratio=ratio,
+                                         models=policy_models(policy)))
+                center_model = center_controls_model(policy, session, model_requirements)
             item['configuration_mismatch'] = {part: different for part in free if (different := mismatch(
-                targets.get(part, {}), configuration, part, requirements=repository_configs.get(r['repo'])))}
+                targets.get(part, {}), configuration, part, requirements=repository_configs.get(r['repo']),
+                center_plan_controls_model=center_model,
+                external_nl_model=external_nl_model if part == 'nl' else None))}
             free = [part for part in free if part not in item['configuration_mismatch']]
         item['execution_config'] = repository_configs.get(r['repo'], {})
         item['assignments'] = assignments

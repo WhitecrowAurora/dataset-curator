@@ -24,11 +24,13 @@ def id_of(image_id):
     return str(int(max(runs, key=len))) if runs else None
 
 
-def strip_prefix(body, names):
+def strip_prefix(body, names, *, force=False):
     for language in ('en', 'zh'):
         prefix = templates.render(names, language)
         if prefix and (body == prefix or body.startswith(prefix + ', ') or body.startswith(prefix + '，')):
             return body[len(prefix):].lstrip('，, ')
+        if force and prefix and body.startswith((prefix + '\n', prefix + '\r\n')):
+            return body[len(prefix):].lstrip()
     tag = templates.tag_of(names[0]) if names else ''
     return body[len(tag):].lstrip() if tag and body.startswith(tag + ' ') else body
 
@@ -109,11 +111,11 @@ def apply(raw, names, part, *, source, force=False, fit=None, review=False):
                 and templates.pick(old) == templates.pick(names) and fitted):
             return raw, False
         while True:
-            clean = strip_prefix(body, names)
+            clean = strip_prefix(body, names, force=force)
             if clean != body:
                 body = clean
                 continue
-            clean = strip_prefix(body, old)
+            clean = strip_prefix(body, old, force=force)
             if clean != body:
                 if not force:
                     if review:

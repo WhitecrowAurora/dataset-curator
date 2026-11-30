@@ -1135,7 +1135,7 @@ def cmd_client(args: argparse.Namespace) -> int:
         resolved = json.loads(center_execution)
         allowed = {"url", "model_name", "mode", "tag_backend", "tag_device",
                    "tag_precision", "tag_batch", "tag_model_dir", "tag_model", "concurrency",
-                   "caption_format", "runtime_fingerprint"}
+                   "caption_format", "runtime_fingerprint", "timeout"}
         for name, value in resolved.items():
             if name in allowed:
                 setattr(args, name, value)
@@ -1152,7 +1152,9 @@ def cmd_client(args: argparse.Namespace) -> int:
     ops = apply_annotation(ops, os.environ.get(ENV_KEY))
     mode = os.environ.get("FOXLABEL_PARTS") or args.mode or ops.output_spec().mode
     args.nl_language = os.environ.get(ENV_LANGUAGE, "") if mode == "nl" else ""
-    hook = _make_progress_writer(args.progress_file, mode if mode in ("tag", "nl") else "both") if args.progress_file else None
+    from .center_runtime.progress import STAGE_PATH_ENV
+    progress_file = os.environ.get(STAGE_PATH_ENV) or args.progress_file
+    hook = _make_progress_writer(progress_file, mode if mode in ("tag", "nl") else "both") if progress_file else None
     # 重试轮数缺省取配置（output.retry_failed_rounds）；命令行显式给了就用它。
     budget = getattr(args, "retry_budget", None)
     if budget is None:

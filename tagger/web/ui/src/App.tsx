@@ -70,7 +70,8 @@ type Route =
 const LAST_KEY = 'tagger-last-job'
 
 function parseRoute(hash: string): Route {
-  const path = hash.replace(/^#/, '') || '/'
+  const path = hash.replace(/^#/, '')
+  if (!path) return { name: 'center' }
   const match = path.match(/^\/(run|results)\/([\w-]+)$/)
   if (match) return { name: match[1] as 'run' | 'results', id: match[2] }
   if (path === '/history') return { name: 'history' }

@@ -1,5 +1,6 @@
 """在线租约：成功回报续期 48 小时；离线派单不依赖在线心跳。"""
 import time
+from .client_version import upgrade
 
 SECONDS = 48 * 3600
 ONLINE_KINDS = ('active', 'prelock')
@@ -26,6 +27,9 @@ def renew(c, device_id, now=None, lease_ids=None):
     query = ("UPDATE leases SET last_beat_at=?,expires_at=? WHERE device_id=?"
              " AND status='open' AND kind IN ('active','prelock') AND expires_at>?")
     args = [now, now + SECONDS, device_id, now]
+    device = c.execute('SELECT client_ver FROM devices WHERE device_id=?', (device_id,)).fetchone()
+    if device and upgrade(dict(device)):
+        query += " AND kind='active'"
     if lease_ids is not None:
         if not lease_ids:
             return

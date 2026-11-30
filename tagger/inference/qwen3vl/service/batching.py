@@ -21,6 +21,13 @@ class BatchScheduler:
         if self.task.done():
             self.task.result()
             raise RuntimeError("Caption scheduler has stopped")
+        if self.queue.full():
+            # The model may still be busy while clients disconnect and retry.
+            for _ in range(self.queue.qsize()):
+                item = self.queue.get_nowait()
+                self.queue.task_done()
+                if item is None or not item[1].cancelled():
+                    self.queue.put_nowait(item)
         future = asyncio.get_running_loop().create_future()
         self.queue.put_nowait((request, future))
         return await future

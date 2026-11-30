@@ -15,17 +15,27 @@ from .service.continuous import ContinuousScheduler
 from .service.requests import caption_request
 
 
+async def _wait_for_disconnect(request: Request):
+    while (await request.receive())["type"] != "http.disconnect":
+        pass
+
+
 def create_app(spec, engine_factory=load_engine, *, request_factory=caption_request, version=VERSION):
     @asynccontextmanager
     async def lifespan(app):
         engine = await asyncio.to_thread(engine_factory, spec)
-        app.state.runtime_info = getattr(engine, "runtime_info", None)
+        requested = spec["batch_size"]
+        capacity = getattr(engine, "batch_capacity", None)
+        batch_size = capacity(requested) if capacity else requested
+        app.state.runtime_info = {**(getattr(engine, "runtime_info", None) or {}), "batch_size": batch_size}
+        if batch_size < requested:
+            print(f"[native] CUDA memory limits concurrent slots to {batch_size} (requested {requested})", flush=True)
         if spec.get("continuous_batching") and getattr(engine, "supports_continuous", True):
-            scheduler = ContinuousScheduler(engine, spec["batch_size"],
+            scheduler = ContinuousScheduler(engine, batch_size,
                                              batch_window_s=spec.get("batch_window_s", 0.01))
-            app.state.runtime_info = {**(app.state.runtime_info or {}), "adaptive_scheduling": False}
+            app.state.runtime_info["adaptive_scheduling"] = False
         else:
-            scheduler = BatchScheduler(engine, spec["batch_size"],
+            scheduler = BatchScheduler(engine, batch_size,
                                        batch_window_s=spec.get("batch_window_s", 0.01))
         scheduler.start()
         app.state.scheduler = scheduler
@@ -38,6 +48,8 @@ def create_app(spec, engine_factory=load_engine, *, request_factory=caption_requ
 
     @app.get("/health")
     def health():
+        if app.state.scheduler.task.done():
+            raise HTTPException(503, "本机推理调度已停止，请查看服务日志")
         return {"status": "ok"}
 
     @app.get("/version")
@@ -54,7 +66,18 @@ def create_app(spec, engine_factory=load_engine, *, request_factory=caption_requ
         try:
             body = await request.json()
             item = await asyncio.to_thread(request_factory, body, spec)
-            result = await app.state.scheduler.submit(item)
+            job = asyncio.create_task(app.state.scheduler.submit(item))
+            disconnected = asyncio.create_task(_wait_for_disconnect(request))
+            try:
+                await asyncio.wait((job, disconnected), return_when=asyncio.FIRST_COMPLETED)
+                if not job.done():
+                    await disconnected
+                    raise HTTPException(499, "推理请求已断开")
+                result = await job
+            finally:
+                job.cancel()
+                disconnected.cancel()
+                await asyncio.gather(job, disconnected, return_exceptions=True)
         except asyncio.QueueFull as exc:
             raise HTTPException(429, "推理队列已满，请稍后重试") from exc
         except (ValueError, TypeError, KeyError, AttributeError, OSError) as exc:

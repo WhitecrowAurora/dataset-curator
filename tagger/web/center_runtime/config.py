@@ -19,8 +19,12 @@ class ExecutionConfig(BaseModel):
     tag_batch: int = Field(0, ge=0, le=128)
     nl_engine: Literal["llamacpp", "vllm", "native"] = "llamacpp"
     nl_model: str = ""
+    nl_zh_model: Literal["", "qwen3vl-8b", "qwen3vl-8b-abliterated"] = ""
+    nl_en_model: Literal["", "torii-gate-0.5", "qwen3vl-8b", "qwen3vl-8b-abliterated"] = ""
     nl_device: str = "auto"
     nl_precision: str = "f16"
+    nl_zh_concurrency: int = Field(0, ge=0, le=256)
+    nl_en_concurrency: int = Field(0, ge=0, le=256)
     served_name: str = "tagger"
     concurrency: int = Field(0, ge=0, le=256)
     max_model_len: int = Field(0, ge=0, le=262144)
@@ -74,10 +78,17 @@ class ExecutionConfig(BaseModel):
 
 EXECUTION_DEFAULTS = ExecutionConfig().model_dump()
 # 目录、身份、凭据和命令模板始终由本机管理。
-REPORT_FIELDS = set(EXECUTION_DEFAULTS) - {"hosting_mode", "resume_on_startup", "max_model_len", "allow_remote_tag_batch", "allow_remote_concurrency"}
+REPORT_FIELDS = set(EXECUTION_DEFAULTS) - {"hosting_mode", "resume_on_startup", "max_model_len",
+    "allow_remote_tag_batch", "allow_remote_concurrency", "nl_zh_model", "nl_en_model",
+    "nl_zh_concurrency", "nl_en_concurrency"}
 # 模型、精度、目录和凭据由本机管理；服务端可调整吞吐参数。
 REMOTE_FIELDS = {"concurrency", "tag_batch"}
 
 
 def execution_config(cfg: dict) -> dict:
-    return ExecutionConfig(**{k: v for k, v in cfg.items() if k in EXECUTION_DEFAULTS}).model_dump()
+    value = {k: v for k, v in cfg.items() if k in EXECUTION_DEFAULTS}
+    for language in ("zh", "en"):
+        field = f"nl_{language}_concurrency"
+        if field not in value:
+            value[field] = value.get("concurrency", 0)
+    return ExecutionConfig(**value).model_dump()

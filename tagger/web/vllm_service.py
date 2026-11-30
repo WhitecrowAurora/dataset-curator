@@ -373,6 +373,7 @@ class VllmService:
               slots: int | None = None,
               device_index: int | None = None,
               model_path: str | None = None,
+              gguf_files: dict | None = None,
               device: str | None = None) -> dict:
         """起服务。立刻返回快照，等就绪在后台线程里做。
 
@@ -529,6 +530,8 @@ class VllmService:
                                "model_path": model_path}
             if device is not None:
                 self._overrides["device"] = device
+            if gguf_files:
+                self._overrides["gguf_files"] = gguf_files
             from ..storage.logs import new_path
             self.log_path = str(new_path(FINGERPRINT_PATH.parent / 'logs', f'{eng}-{port}'))
             self._notes.clear()
@@ -599,7 +602,7 @@ class VllmService:
             from ..hardware import visible_gpus, visible_gpus_error
             from .. import nl_engine as nl_engine_mod
             from ..model_loader import (fingerprint_env, probe_version,
-                                        start_server, wait_ready)
+                                        refresh_native_runtime, start_server, wait_ready)
             from ..nl_engine import check_engine
 
             engine = normalize_engine(overrides.get("engine"))
@@ -661,6 +664,9 @@ class VllmService:
                     gpus = [gpus[idx]]
                     device_index = gpus[0].index
                 profile = resolve_profile(load_tier_table(DEFAULT_TIERS), gpus[0], **profile_options)
+            if overrides.get("gguf_files"):
+                from ..nl_engine import bound_profile
+                profile = bound_profile(profile, overrides["gguf_files"])
             if overrides.get("model_path"):
                 from dataclasses import replace
 
@@ -700,10 +706,6 @@ class VllmService:
                                   engine=engine,
                                   slots_override=overrides.get("slots"),
                                   device_index=device_index)
-                if engine == "native":
-                    with self._lock:
-                        if current():
-                            self.profile = handle.profile.summary()
             if not current():
                 # 起进程的这几秒里已经被叫停：status 已是 stopped，但进程刚建出来。
                 raise _Cancelled()
@@ -737,6 +739,8 @@ class VllmService:
             #   才走到这行，所以启动就崩的机器反而看不到。
             if engine == "llamacpp":
                 handle.vllm_version = nl_engine_mod.probe_version(handle.base_url)
+            elif engine == "native":
+                refresh_native_runtime(handle)
             else:
                 handle.vllm_version = probe_version(handle.base_url)
             fp = fingerprint_env(handle)
@@ -746,6 +750,8 @@ class VllmService:
             with self._lock:
                 if not current():
                     raise _Cancelled()
+                if engine == "native":
+                    self.profile = handle.profile.summary()
                 self._fingerprint = fp
                 self.ready_at = time.time()
                 self.status = "ready"

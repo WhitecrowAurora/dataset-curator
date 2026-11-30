@@ -1,6 +1,7 @@
 """管理员控制在线派单；暂停保留现有租约与离线工单。"""
 import json
 import time
+from .client_version import upgrade
 
 KEY = 'auto_dispatch_v1'
 
@@ -38,9 +39,9 @@ def update(c, body, actor):
     return dict(dispatch=value, canceled_starts=canceled)
 
 
-def offered(c, leases):
-    """当前分片继续处理；暂停期间不把预锁交给 worker 下载或升级。"""
-    return leases if running(c) else [lease for lease in leases if lease['kind'] != 'prelock']
+def offered(c, leases, device):
+    """当前分片可继续；停止派工时隐藏预取租约。"""
+    return leases if running(c) and not upgrade(device) else [lease for lease in leases if lease['kind'] != 'prelock']
 
 
 def overview(c):

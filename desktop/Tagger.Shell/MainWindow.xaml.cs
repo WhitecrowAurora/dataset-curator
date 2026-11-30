@@ -141,20 +141,16 @@ public partial class MainWindow : Window
             if (Uri.TryCreate(e.Uri, UriKind.Absolute, out var uri)) OpenExternal(uri.ToString());
         };
 
-        core.NavigationCompleted += (_, e) =>
-        {
-            if (e.IsSuccess)
+        _browser.WatchPage(core,
+            () => ShowLoading("正在载入界面…", _server!.Url, ""),
+            () =>
             {
                 _browser.View!.Visibility = Visibility.Visible;
                 Overlay.Visibility = Visibility.Collapsed;
-            }
-            else
-            {
-                ShowError("页面载入失败。本地服务可能已经退出。", e.WebErrorStatus.ToString());
-            }
-        };
+                AppLog.Write("本地界面已显示");
+            },
+            ShowWebViewError);
 
-        // 渲染进程崩溃时窗口会一直白屏，必须给个说法。
         core.ProcessFailed += (_, e) =>
         {
             AppLog.Write($"WebView2 进程异常：{e.ProcessFailedKind}");
@@ -162,11 +158,18 @@ public partial class MainWindow : Window
                 e.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited)
             {
                 _webViewReady = false;
-                ShowError("界面进程崩了。可以点重试重新载入。", e.ProcessFailedKind.ToString());
+                _browser.CancelPageLoad();
+                ShowWebViewError("内嵌浏览器进程已退出。", e.ProcessFailedKind.ToString());
             }
         };
 
         _webViewReady = true;
+    }
+
+    private void ShowWebViewError(string message, string detail)
+    {
+        AppLog.Write($"{message} {detail} 地址：{_server?.Url}");
+        ShowError(message, $"{detail}\n地址：{_server?.Url}\nShell 日志：{AppLog.LogPath}");
     }
 
     private void OnServerOutput(string line)
@@ -183,6 +186,7 @@ public partial class MainWindow : Window
 
     private void ShowLoading(string status, string detail, string hint)
     {
+        if (_browser.View is { } view) view.Visibility = Visibility.Collapsed;
         ErrorPanel.Visibility = Visibility.Collapsed;
         LoadingPanel.Visibility = Visibility.Visible;
         Overlay.Visibility = Visibility.Visible;
@@ -194,6 +198,7 @@ public partial class MainWindow : Window
 
     private void ShowError(string message, string log, bool canInstall = false)
     {
+        if (_browser.View is { } view) view.Visibility = Visibility.Collapsed;
         LoadingPanel.Visibility = Visibility.Collapsed;
         ErrorPanel.Visibility = Visibility.Visible;
         Overlay.Visibility = Visibility.Visible;
@@ -338,19 +343,14 @@ public partial class MainWindow : Window
 
     private void OnOpenBrowserClick(object sender, RoutedEventArgs e)
     {
-        if (_server is not null)
-        {
-            OpenExternal(_server.Url);
-            return;
-        }
         try
         {
-            // 服务没起来时也让人能看一眼浏览器——说不定浏览器能给出更多线索
-            OpenExternal("http://127.0.0.1:27100/");
+            OpenExternal(_server?.Url ?? "http://127.0.0.1:27100/");
         }
         catch (Exception ex)
         {
             AppLog.Write(ex, "打开浏览器失败");
+            LogText.AppendText($"\n打开浏览器失败：{ex.Message}");
         }
     }
 

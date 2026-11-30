@@ -63,6 +63,8 @@ INSTRUCTIONS = (
     "Tagger 打标器：图像训练数据的 tag / NL 描述标注、分包与封包流水线。"
     "先调 tagger_health 确认本机 Web 服务（默认 http://127.0.0.1:27100）在跑；"
     "不通就调 tagger_web_start 或让用户双击 Tagger.Shell.exe。"
+    "配置调度中心已领取任务的模型时，使用 tagger_center_task_setup：先 preview，"
+    "再提交 rows 与 weights；weights 可包含多个自然语言模型和多个量化组合。"
     "建任务前先读 tagger_defaults 与 tagger_job_form，用 tagger_browse / tagger_preview 核对素材目录与盘位。"
     "tagger_job_start 的 spec 只能用 /api/jobs 的真实字段，拼错字段会被静默忽略，"
     "拿不准就用 tagger_endpoints 查 /openapi.json。"
@@ -473,6 +475,67 @@ def tool_api(args: dict[str, Any]) -> dict[str, Any]:
     return _request(method, path, query=query, body=body)
 
 
+def tool_center_task_setup(args: dict[str, Any]) -> dict[str, Any]:
+    """通过本机 Web API 配置中心任务，并沿用同一套权重校验与准备流程。"""
+    action = args.get("action") or "preview"
+    path = "/api/center/task-setup"
+    if action == "preview":
+        result = _request("GET", path, query={"repo": args.get("repo") or ""})
+        if result["ok"]:
+            result["hint"] = (
+                "从 data.rows 和 data.signature 原样提交 start。额外权重放在 weights 数组中，"
+                "每项包含 model 与 precision，可同时选择多个模型和多个量化等级。"
+                "这些额外权重会下载并验证，任务推理仍按 rows 中的中英文角色选择模型。"
+            )
+        return result
+    if action == "job":
+        return _request("GET", path + "/job")
+    if action == "start":
+        repo, signature, rows = args.get("repo"), args.get("signature"), args.get("rows")
+        weights = args.get("weights", [])
+        if not isinstance(repo, str) or not repo or not isinstance(signature, str) or not signature:
+            return {"ok": False, "error": "start 需要 preview 返回的 repo 和 signature", "data": None}
+        if not isinstance(rows, list) or not rows:
+            return {"ok": False, "error": "start 需要 preview 返回的 rows 数组", "data": None}
+        if not isinstance(weights, list) or any(
+            not isinstance(weight, dict)
+            or not isinstance(weight.get("model"), str)
+            or not isinstance(weight.get("precision"), str)
+            for weight in weights
+        ):
+            return {"ok": False, "error": "weights 必须是包含 model 和 precision 的数组", "data": None}
+        body = {
+            "repo": repo,
+            "signature": signature,
+            "rows": rows,
+            "weights": weights,
+            "engine": args.get("engine") or "",
+            "accel": args.get("accel") is True,
+        }
+        result = _request("POST", path, body=body)
+        if result["ok"]:
+            result["hint"] = "配置任务已启动；用 tagger_center_task_setup(action='job') 轮询准备进度。"
+        return result
+    if action == "unlock":
+        field = args.get("field")
+        signature = args.get("signature")
+        if not isinstance(signature, str) or not signature or field not in ("model", "precision", "repo", "all"):
+            return {"ok": False, "error": "unlock 需要有效的 signature 和 field", "data": None}
+        body = {"signature": signature, "field": field}
+        if field != "all":
+            role = args.get("role")
+            if not isinstance(role, str) or not role:
+                return {"ok": False, "error": "解除单个字段锁定时需要 role", "data": None}
+            body["role"] = role
+        return _request("POST", path + "/unlock", body=body)
+    return {
+        "ok": False,
+        "error": f"未知 action：{action}",
+        "allowed": ["preview", "start", "job", "unlock"],
+        "data": None,
+    }
+
+
 TOOL_IMPL = {
     "tagger_health": tool_health,
     "tagger_web_start": tool_web_start,
@@ -489,6 +552,7 @@ TOOL_IMPL = {
     "tagger_datajob": tool_datajob,
     "tagger_endpoints": tool_endpoints,
     "tagger_api": tool_api,
+    "tagger_center_task_setup": tool_center_task_setup,
 }
 
 
@@ -612,6 +676,33 @@ TOOLS: list[dict[str, Any]] = [
         "name": "tagger_endpoints",
         "description": "从 /openapi.json 列出全部 HTTP 路由（method/path/summary），可按关键字过滤。找没封装成专用工具的能力时用。",
         "inputSchema": _obj({"filter": {**_STR, "description": "路径或摘要的子串，如 jobs / prompts / conflicts / center；留空列全部"}}),
+    },
+    {
+        "name": "tagger_center_task_setup",
+        "description": "配置调度中心已领取任务的模型与权重：preview 查看当前要求，start 应用并准备权重，job 查询准备进度，unlock 解除已保存的锁定。weights 可选择多个自然语言模型和多个量化等级组合。start 会执行下载、量化和加载验证，应在用户确认后调用。",
+        "inputSchema": _obj({
+            "action": {"type": "string", "enum": ["preview", "start", "job", "unlock"], "description": "默认 preview"},
+            "repo": {**_STR, "description": "preview 可选仓库；start 必须使用 preview 返回值"},
+            "signature": {**_STR, "description": "start/unlock 使用 preview 返回的签名"},
+            "rows": {"type": "array", "items": _obj({
+                "role": {"type": "string", "enum": ["tag", "nl", "zh", "en"]},
+                "model": _STR,
+                "precision": _STR,
+                "repo": _STR,
+                "required_model": _STR,
+                "required_precision": _STR,
+                "current_model": _STR,
+                "locks": {"type": "array", "items": _STR},
+            }, ["role", "model", "precision", "repo"]), "description": "start 使用 preview 返回的 rows"},
+            "weights": {"type": "array", "items": _obj({
+                "model": _STR,
+                "precision": {"type": "string", "enum": ["q4", "q6", "q8", "f16"]},
+            }, ["model", "precision"]), "description": "可重复选择多模型、多量化组合，例如 [{model:'qwen3vl-8b',precision:'q4'},{model:'qwen3vl-8b',precision:'q6'}]"},
+            "engine": {"type": "string", "enum": ["llamacpp", "native"], "description": "start 使用的本地 NL 推理引擎"},
+            "accel": {**_BOOL, "description": "native 引擎是否准备可选 CUDA 加速依赖"},
+            "role": {**_STR, "description": "unlock 单字段锁定时使用 preview rows 的 role"},
+            "field": {"type": "string", "enum": ["model", "precision", "repo", "all"], "description": "unlock 解除的字段，all 清除整组保存的任务配置"},
+        }, ["action"]),
     },
     {
         "name": "tagger_api",

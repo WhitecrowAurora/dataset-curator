@@ -268,6 +268,7 @@ class JsonlSink:
     _append_offset: int | None = field(default=None, init=False)
     writer: str = ""
     on_commit: object = None
+    on_replace: object = None
 
     def __post_init__(self) -> None:
         self.out_dir = Path(self.out_dir)
@@ -319,28 +320,32 @@ class JsonlSink:
         rows = self._rows
         if self._path is not None:
             data = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows).encode("utf-8")
-            with self._path.open("a+b", buffering=0) as fh:
-                if self._append_offset is None:
-                    _repair_jsonl_tail(fh)
-                    self._append_offset = fh.tell()
-                else:
-                    # 上次写盘或回滚失败：先撤掉那一批，再重试，避免重复追加。
-                    fh.truncate(self._append_offset)
-                try:
-                    remaining = memoryview(data)
-                    while remaining:
-                        written = fh.write(remaining)
-                        if not written:
-                            raise OSError("JSONL 写入未完成")
-                        remaining = remaining[written:]
-                    os.fsync(fh.fileno())
-                except OSError:
-                    try:
+            from .storage.locking import FileLock
+            with FileLock(self._path.with_suffix(".lock")):
+                with self._path.open("a+b", buffering=0) as fh:
+                    if self._append_offset is None:
+                        _repair_jsonl_tail(fh)
+                        self._append_offset = fh.tell()
+                    else:
+                        # 上次写盘或回滚失败：先撤掉那一批，再重试，避免重复追加。
                         fh.truncate(self._append_offset)
+                    try:
+                        remaining = memoryview(data)
+                        while remaining:
+                            written = fh.write(remaining)
+                            if not written:
+                                raise OSError("JSONL 写入未完成")
+                            remaining = remaining[written:]
+                        os.fsync(fh.fileno())
                     except OSError:
-                        pass  # 保留 offset 和整批缓冲，下次 flush 继续回滚。
-                    raise
+                        try:
+                            fh.truncate(self._append_offset)
+                        except OSError:
+                            pass  # 保留 offset 和整批缓冲，下次 flush 继续回滚。
+                        raise
             self._append_offset = None
+            if self.on_commit is not None:
+                self.on_commit(self._path, rows)
             self._rows.clear()
             return self._path
 
@@ -368,6 +373,13 @@ class JsonlSink:
 
     def close(self) -> None:
         self.flush()
+
+    def replace_nl_rows(self, updates: dict[str, dict]) -> set[str]:
+        """原子替换指定行的 NL 字段，保留 TAG 及其他行内容。"""
+        self.flush()
+        if self._path is None or not updates:
+            return set()
+        return _replace_nl_rows(self._path, updates, self.on_replace, self.on_commit)
 
 
 def _repair_jsonl_tail(fh) -> None:
@@ -399,6 +411,58 @@ def _repair_jsonl_tail(fh) -> None:
     fh.seek(0, os.SEEK_END)
 
 
+def _replace_nl_rows(path: Path, updates: dict[str, dict], on_replace=None,
+                     on_commit=None) -> set[str]:
+    from .storage.locking import FileLock
+
+    if on_commit is not None and on_replace is None:
+        return set()
+    pending = {str(image_id): payload for image_id, payload in updates.items()}
+    updated = set()
+    temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        with FileLock(path.with_suffix(".lock")):
+            with path.open("r", encoding="utf-8", newline="") as source, \
+                    temp.open("w", encoding="utf-8", newline="\n") as target:
+                for line in source:
+                    try:
+                        row = json.loads(line)
+                    except ValueError as exc:
+                        raise ValueError(f"JSONL 产物包含损坏行，拒绝更新 {path.name}") from exc
+                    if not isinstance(row, dict):
+                        raise ValueError(f"JSONL 产物包含非对象行，拒绝更新 {path.name}")
+                    image_id = str(row.get("image_id") or "")
+                    payload = pending.get(image_id)
+                    if payload is not None and row.get("nl"):
+                        try:
+                            previous = json.loads(row["nl"])
+                        except (TypeError, ValueError):
+                            previous = {}
+                        replacement = dict(payload)
+                        if isinstance(previous, dict) and "tag_count" in previous:
+                            replacement["tag_count"] = previous["tag_count"]
+                        row["nl"] = json.dumps(replacement, ensure_ascii=False)
+                        row["ts"] = time.time()
+                        updated.add(image_id)
+                    target.write(json.dumps(row, ensure_ascii=False))
+                    target.write("\n")
+                target.flush()
+                os.fsync(target.fileno())
+            if updated:
+                temp.replace(path)
+                from .storage.atomic import sync_directory
+                sync_directory(path.parent)
+                if on_replace is not None:
+                    on_replace(path)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+    if not updated:
+        temp.unlink(missing_ok=True)
+        return updated
+    return updated
+
+
 class MultiShardSink:
     """一包一文件：每个来源包各一个 `artifacts-<包名>.jsonl`。
 
@@ -412,12 +476,13 @@ class MultiShardSink:
     """
 
     def __init__(self, out_dir: str | Path, *, rows_per_file: int = 2000,
-                 append: bool = True, writer: str = "", on_commit=None):
+                 append: bool = True, writer: str = "", on_commit=None, on_replace=None):
         self.out_dir = Path(out_dir)
         self.rows_per_file = max(1, int(rows_per_file))
         self.append = append
         self.writer = writer
         self.on_commit = on_commit
+        self.on_replace = on_replace
         self._by_shard: dict[str, JsonlSink] = {}
         self._stem_owner: dict[str, str] = {}
         self._current = ""
@@ -458,7 +523,8 @@ class MultiShardSink:
         if sink is None:
             sink = JsonlSink(self.out_dir, rows_per_file=self.rows_per_file,
                              stem=self._stem_for(key), append=self.append,
-                             writer=self.writer, on_commit=self.on_commit)
+                             writer=self.writer, on_commit=self.on_commit,
+                             on_replace=self.on_replace)
             self._by_shard[key] = sink
         return sink
 
@@ -490,6 +556,17 @@ class MultiShardSink:
         if parts is not None:
             row[EXCLUDED_KEY]["parts"] = list(parts)
         self._sink_for(key).append_row(row)
+
+    def replace_nl_rows(self, updates: dict[tuple[str, str], dict]) -> set[tuple[str, str]]:
+        grouped = {}
+        for (shard, image_id), payload in updates.items():
+            grouped.setdefault(str(shard or ""), {})[str(image_id)] = payload
+        replaced = set()
+        for shard, rows in grouped.items():
+            sink = self._sink_for(shard)
+            replaced.update((shard, image_id)
+                            for image_id in sink.replace_nl_rows(rows))
+        return replaced
 
     def flush(self) -> None:
         for sink in self._by_shard.values():

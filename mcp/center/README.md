@@ -16,13 +16,15 @@
 
 管理员可以在「概览 → NL 中英文配比」设置仓库策略，也可以调用 `center_repository_settings`。以下配置将 30% 设为中文整包抽取概率。
 
+只对特定 ID 使用整包模式时，用 `center_user_language_mode`，参数为 `{"user_id":"指定ID","mode":"package"}`；`mode="follow"` 取消覆盖。`center_nl_language_statistics` 的 `users` 可查询当前用户模式。比例仍使用各仓库设置，不修改其他 ID；已领取与预锁计划保留。外部 SGLang／Marlin 命令的接入说明见 [整包语言模式](../../docs/center-package-language.md)。
+
 ```json
 {"repo":"MatchaCuratio/Anime-2024Dru768-8M","action":"language","policy":{"enabled":true,"strategy":"package","target_zh_ratio":0.3,"english_model":"torii-gate-0.5"}}
 ```
 
 `policy` 支持局部更新。`strategy` 可选 `image` 逐图抽取或 `package` 整包抽取。`target_zh_ratio` 为 0～1，默认 0.3，英文为余数。逐图模式结合累计结果与在途配额调整，英文计划至少 20%。整包模式按分片抽取，同一源分片续领沿用首次分配的语言。关闭策略时传 `{"enabled":false}`，其余设置保留。
 
-`english_model` 可选 `torii-gate-0.5`、`qwen3vl-8b` 或 `qwen3vl-8b-abliterated`。逐图模式可传空字符串沿用客户端模型。整包模式默认使用 ToriiGate-0.5 生成英文。整包或指定英文模型需要联网托管客户端上报 `nl_language_plan_v2=true`，可用 `center_client_versions` 查看。此时中文固定用 Qwen3-VL 8B，缺少所需量化模型时暂停，模型就绪后继续。
+`english_model` 可选 `torii-gate-0.5`、`qwen3vl-8b` 或 `qwen3vl-8b-abliterated`。逐图模式可传空字符串沿用客户端模型。整包模式默认使用 ToriiGate-0.5 生成英文。指定英文模型需要联网托管客户端上报 `nl_language_plan_v3=true`；整包也可由在握手中声明 `nl_package_plan_v3=true` 的自定义外部命令执行。新计划的中文固定使用 Qwen3-VL 8B 非审查版 `qwen3vl-8b-abliterated`，客户端本机服务可选择 llama.cpp 或 native 引擎。本机托管所需量化模型缺失时任务暂停，模型就绪后继续。历史 v2 租约仍按其保存的旧模型计划执行。
 
 语言策略应用于后续新租约。当前在线租约及预锁保留已有计划，离线工单沿用其原有流程。管理员读取接口为 `GET /admin/v1/nl-language?repo=...`。设置复用 `/admin/v1/scheduling` 的 `action=repository_settings, operation=language, policy=...`。
 

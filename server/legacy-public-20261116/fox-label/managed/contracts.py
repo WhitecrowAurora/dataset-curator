@@ -125,12 +125,40 @@ def report(body):
         raise ManagedError("引擎能力格式不正确")
     clean["engines"] = [x for x in engines if x in ("llamacpp", "vllm", "native")]
     clean["actions"] = [x for x in caps.get("actions", []) if x in ("configure", "probe", "force_continue", "artist_review")]
-    for key in ('nl_language_plan_v1', 'nl_language_plan_v2'):
+    for key in ('nl_language_plan_v1', 'nl_language_plan_v2', 'nl_language_plan_v3'):
         if key not in caps:
             continue
         if type(caps[key]) is not bool:
             raise ManagedError('语言配比能力必须为布尔值')
         clean[key] = caps[key]
+    if 'nl_language_models' in caps:
+        selected = caps['nl_language_models']
+        from nl_language.store import EN_MODELS, LEGACY_ZH_MODEL, ZH_MODEL
+        allowed = {'zh': ('', LEGACY_ZH_MODEL, ZH_MODEL), 'en': ('', *EN_MODELS)}
+        if (not isinstance(selected, dict) or set(selected) - set(allowed)
+                or any(not isinstance(value, str) or value not in allowed[key] for key, value in selected.items())):
+            raise ManagedError('中英文 NL 模型选择不受支持')
+        clean['nl_language_models'] = dict(selected)
+    if 'nl_task_weights' in caps:
+        rows = caps['nl_task_weights']
+        from nl_language.store import EN_MODELS, LEGACY_ZH_MODEL, ZH_MODEL
+        allowed = {'zh': (LEGACY_ZH_MODEL, ZH_MODEL), 'en': EN_MODELS}
+        if not isinstance(rows, list) or len(rows) > 64:
+            raise ManagedError('任务模型就绪状态格式不正确')
+        task_weights = []
+        for row in rows:
+            if (not isinstance(row, dict) or row.get('role') not in allowed
+                    or row.get('model') not in allowed[row['role']]
+                    or not isinstance(row.get('repo'), str) or not row['repo']
+                    or not isinstance(row.get('package', ''), str)
+                    or not isinstance(row.get('precision'), str)
+                    or len(row['precision']) > 16 or type(row.get('ready')) is not bool):
+                raise ManagedError('任务模型就绪状态格式不正确')
+            task_weight = {key: public(row.get(key, ''))
+                           for key in ('repo', 'package', 'role', 'model', 'precision')}
+            task_weight['ready'] = row['ready']
+            task_weights.append(task_weight)
+        clean['nl_task_weights'] = task_weights
     if 'remote_concurrency' in caps:
         value=caps['remote_concurrency']
         if not isinstance(value,dict) or set(value)-{'concurrency','tag_batch'} or any(type(v) is not bool for v in value.values()):

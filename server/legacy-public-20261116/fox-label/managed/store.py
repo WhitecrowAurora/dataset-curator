@@ -165,11 +165,12 @@ def poll(store, dispatch, body):
                         later = c.execute("SELECT 1 FROM managed_commands WHERE session_id=? AND seq>? AND action IN ('start','stop')", (session, cmd['seq'])).fetchone()
                         if not later:
                             automation.intent(c, device_id, "stop", reason="failure")
-        c.execute("UPDATE managed_sessions SET last_seen=?,last_seq=?,state=?,config=?,capabilities=?"
-                  " WHERE session_id=?", (now, seq, dump(state), dump(cfg), dump(caps), session))
-        if old:
+        if old and not body.get('released', False):
             from .tuning import confirmed
             confirmed(c, session, seq, json.loads(old['config']), cfg)
+        saved_config = old['config'] if old and body.get('released', False) else dump(cfg)
+        c.execute("UPDATE managed_sessions SET last_seen=?,last_seq=?,state=?,config=?,capabilities=?"
+                  " WHERE session_id=?", (now, seq, dump(state), saved_config, dump(caps), session))
         if "inventory" in body:
             from history.store import inventory
             inventory(c, device_id, body["inventory"], now)
@@ -191,6 +192,9 @@ def poll(store, dispatch, body):
                 from scheduling.transitions import reconcile
                 reconcile(c, dispatch)
             c.execute("UPDATE devices SET last_seen=? WHERE device_id=?", (now, device_id))
+            if "client_ver" in body:
+                client_ver = dispatch._opt_str(body["client_ver"], "client_ver", 32)
+                c.execute("UPDATE devices SET client_ver=? WHERE device_id=?", (client_ver, device_id))
             from scheduling.lifetime import renew
             renew(c, device_id, now)
             c.execute("UPDATE users SET last_seen=? WHERE user_id=?", (now, user))

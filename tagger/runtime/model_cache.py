@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import gc
+import hashlib
 import mmap
 import threading
 from collections import OrderedDict
@@ -105,6 +106,42 @@ class ModelCache:
                 entry.users -= 1
                 self._trim()
 
+    def warm_weights(self, paths):
+        """保留 GGUF 文件映射并预热主机文件页缓存；内存紧张时不占用预算。"""
+        files = tuple(dict.fromkeys(Path(path).resolve() for path in paths))
+        if not files:
+            return False
+        try:
+            stats = tuple(path.stat() for path in files)
+        except OSError:
+            return False
+        if any(not path.is_file() or not stat.st_size for path, stat in zip(files, stats)):
+            return False
+        size = sum(stat.st_size for stat in stats)
+        identity = "\n".join(f"{path}\0{stat.st_size}\0{stat.st_mtime_ns}"
+                             for path, stat in zip(files, stats))
+        key = "weights:" + hashlib.sha256(identity.encode("utf-8")).hexdigest()
+        with self.lock:
+            if not self.enabled:
+                return False
+            self._trim()
+            if key in self.entries:
+                # 保留 mmap 引用即可让后续模型进程复用系统文件缓存；不必每次切换
+                # 都再顺序扫描整份权重。页面被系统回收时，模型加载仍会按需读回。
+                self.entries.move_to_end(key)
+                return True
+        _, free, reserve, budget = self._budget()
+        if size > budget or free - size < reserve:
+            return False
+        try:
+            with self.acquire(key, lambda: WeightFiles(files), size,
+                              lambda value: value.close(), "mapped_weights") as cache:
+                cache.warm()
+        except (OSError, MemoryError, ValueError):
+            return False
+        with self.lock:
+            return key in self.entries
+
     def forget(self, prefix=""):
         with self.lock:
             for key, entry in list(self.entries.items()):
@@ -144,9 +181,8 @@ class WeightFiles:
 
     def warm(self):
         for mapped in self.maps:
-            for offset in range(0, len(mapped), 8 << 20):
-                # 有限临时块触发文件缓存；不额外复制整套权重。
-                mapped[offset:offset + (8 << 20)]
+            # 每页只取一个字节，触发文件页缓存而不复制整份模型。
+            mapped[::mmap.PAGESIZE]
 
     def close(self):
         for mapped in self.maps:

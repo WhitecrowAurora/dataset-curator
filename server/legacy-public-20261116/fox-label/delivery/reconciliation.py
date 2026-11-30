@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+from itertools import chain
 from pathlib import Path
 
 from verification.history import read_rows, reconcile
@@ -31,8 +32,10 @@ def snapshot(c, repo, pkg, sha):
     if not row:
         return {"ok": True, "rows": [], "report": None, "source_sha256": sha}
     rows = json.loads(row["rows_json"])
+    report = json.loads(row['report_json'])
     digest = hashlib.sha256(row["rows_json"].encode()).hexdigest()
-    return {"ok": True, "rows": rows, "report": json.loads(row["report_json"]),
+    del row
+    return {"ok": True, "rows": rows, "report": report,
             "source_sha256": sha, "sha256": digest,
             "resolutions": [{**{k: r[k] for k in ('image_id', 'part', 'state', 'updated_at')},
                               'value': json.loads(r['variants_json'])[r['chosen']] if r['state'] == 'resolved' else ''}
@@ -52,11 +55,13 @@ def merge(c, repo, pkg, sha, expected, rows, submitted_at=None, *, artist_normal
                       artist_policy=artist_policy, review_report=artist_review)
     old = c.execute("SELECT * FROM package_artifacts WHERE repo=? AND pkg=? AND source_sha256=?",
                     (repo, pkg, sha)).fetchone()
-    old_rows = json.loads(old['rows_json']) if old else []
+    old = dict(old) if old else None
+    old_rows = json.loads(old.pop('rows_json')) if old else []
+    previous = json.loads(old['report_json']) if old else {}
     incoming = rows
     if source['state'] == 'ready':
         known = set(expected)
-        rejected = [r for r in [*old_rows, *rows] if r.get('image_id') not in known]
+        rejected = [r for r in chain(old_rows, rows) if r.get('image_id') not in known]
         old_rows = [r for r in old_rows if r.get('image_id') in known]
         incoming = [r for r in rows if r.get('image_id') in known]
         if rejected:
@@ -64,23 +69,23 @@ def merge(c, repo, pkg, sha, expected, rows, submitted_at=None, *, artist_normal
                       (repo, pkg, sha, json.dumps(rejected, ensure_ascii=False)))
     else:
         rejected = []
-    normalized, current = reconcile(expected, list(conflicts.prepare(c, repo, pkg, sha, old_rows, incoming, expected, submitted_at)))
+    normalized, current = reconcile(expected, conflicts.prepare(c, repo, pkg, sha, old_rows, incoming, expected, submitted_at))
+    if source['state'] != 'ready':
+        known = set(expected)
     if old:
         if old["ids_sha256"] != current["ids_sha256"] and source["state"] != "ready":
             raise ValueError("源分片图片清单与已有验收不一致")
         # 老版本仅存冲突文字；保留无法恢复第二结果的冲突，允许明确重做。
-        previous = json.loads(old["report_json"])
         saved_keys = {(r['image_id'], r['part']) for r in conflicts.records(c, repo, pkg, sha)}
         for message in previous.get('conflicts', []):
             for part in ('tag', 'nl'):
                 suffix = ': ' + part + ' 内容冲突'
                 if message.endswith(suffix):
                     iid = message[:-len(suffix)]
-                    if iid in set(expected) and (iid, part) not in saved_keys:
+                    if iid in known and (iid, part) not in saved_keys:
                         value = next((r.get(part) for r in old_rows if r['image_id'] == iid), '')
                         c.execute('INSERT OR IGNORE INTO artifact_conflicts VALUES(?,?,?,?,?,?,?,NULL,?,?)',
                                   (repo, pkg, sha, iid, part, json.dumps([value]), 'pending', '', time.time()))
-    known = set(expected)
     evidence = conflicts.records(c, repo, pkg, sha)
     pending = [r for r in evidence if r['state'] == 'pending' and r['image_id'] in known]
     rejection = c.execute('SELECT rows_json FROM source_rejections WHERE repo=? AND pkg=? AND source_sha256=?', (repo, pkg, sha)).fetchone()
@@ -94,12 +99,13 @@ def merge(c, repo, pkg, sha, expected, rows, submitted_at=None, *, artist_normal
     current['ok'] = len(current['complete_parts']) == 2
     decorate(current, source)
     from annotation.review import current_issues
-    previous = json.loads(old['report_json']) if old else {}
     current['artist_issues'] = current_issues(previous, artist_review)
     current['artist_checks'] = dict(previous.get('artist_checks') or {})
     current['artist_checks'].update({p: artist_review['reviewed_at'] for p in artist_review.get('parts', [])})
     if artist_review:
         current['artist_reinject'] = artist_review
+    from .nl_tokens import apply as review_nl_tokens
+    review_nl_tokens(c, repo, pkg, sha, normalized, current, evidence, previous.get('nl_token_stats'))
     encoded = json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
     updated_at = time.time()
     c.execute("INSERT INTO package_artifacts VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(repo,pkg,source_sha256)"
@@ -113,7 +119,7 @@ def merge(c, repo, pkg, sha, expected, rows, submitted_at=None, *, artist_normal
     # 补传冲突或管理员重做会撤回已完成侧；仅等待源清单不等于产物缺失。
     complete = current.get('provisional_complete_parts', current['complete_parts'])
     # 旧版允许仅申报完成而不上传正文；首次补传另一侧不能凭缺少快照撤回它。
-    observed = {part for row in [*old_rows, *incoming] for part in ('tag', 'nl')
+    observed = {part for row in chain(old_rows, incoming) for part in ('tag', 'nl')
                 if row.get(part) or part in (row.get('outcomes') or {})}
     observed.update(blocked)
     observed.update(r['part'] for r in evidence if r['image_id'] in known)

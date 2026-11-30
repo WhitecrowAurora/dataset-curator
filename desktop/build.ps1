@@ -26,18 +26,18 @@ if (-not (Test-Path $proj)) {
     throw "找不到项目文件：$proj"
 }
 
-# 前端也得构建，否则壳子打开的是"请先 npm run build"的提示页。
-$dist = Join-Path $root "tagger\web\ui\dist\index.html"
-if (-not (Test-Path $dist)) {
-    Write-Host "[build] 前端还没构建，先跑 npm run build" -ForegroundColor Yellow
-    $ui = Join-Path $root "tagger\web\ui"
-    Push-Location $ui
-    try {
-        if (-not (Test-Path (Join-Path $ui "node_modules"))) { npm install }
-        npm run build
+# 每次构建都更新前端，避免存在旧 dist 时把新后端配上旧界面。
+$ui = Join-Path $root "tagger\web\ui"
+Push-Location $ui
+try {
+    if (-not (Test-Path (Join-Path $ui "node_modules"))) {
+        npm ci
+        if ($LASTEXITCODE -ne 0) { throw "npm ci 失败（退出码 $LASTEXITCODE）" }
     }
-    finally { Pop-Location }
+    npm run build
+    if ($LASTEXITCODE -ne 0) { throw "前端构建失败（退出码 $LASTEXITCODE）" }
 }
+finally { Pop-Location }
 
 # 注意别用 $args：那是 PowerShell 的自动变量，覆盖它会让人以为能传参进来。
 $publishArgs = @(

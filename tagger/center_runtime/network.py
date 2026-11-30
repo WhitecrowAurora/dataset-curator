@@ -85,7 +85,9 @@ def _opener(mode, proxy, redirects):
         handlers.append(_ExplicitProxy({"http": proxy, "https": proxy}))
     if not redirects:
         handlers.append(_NoRedirect())
-    return urllib.request.build_opener(*handlers)
+    client = urllib.request.build_opener(*handlers)
+    client.addheaders = [("User-Agent", "lulynx-tagger/0.1")]
+    return client
 
 
 def opener(url, values=None, *, redirects=False):

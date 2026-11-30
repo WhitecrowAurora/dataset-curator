@@ -410,10 +410,11 @@ def _lease_view(c: sqlite3.Connection, lease: dict, p: dict | None = None) -> di
     held = max(0.0, now - lease["issued_at"])
     declare_h = (p or params())["declare_hours"]
     overdue_s = now - lease['expires_at'] if lease['kind'] in lease_lifetime.ONLINE_KINDS else held - declare_h * 3600
-    from nl_language.allocation import lease_plan
+    from nl_language.allocation import ZH_RUNTIME, lease_plan
     language_plan = lease_plan(c, lease['lease_id'])
     if language_plan and language_plan['source_sha256'] != pkg.get('sha256'):
         language_plan = None
+    zh_runtime = language_plan and language_plan.get('models') and language_plan['zh_ratio'] > 0
     return {
         "lease_id": lease["lease_id"],
         "kind": lease["kind"],
@@ -429,6 +430,7 @@ def _lease_view(c: sqlite3.Connection, lease: dict, p: dict | None = None) -> di
         "assigned_parts": part_leases.parts(lease),
         "annotation": json.loads(lease.get("annotation_json") or "{}"),
         **({'nl_language_plan': language_plan} if language_plan else {}),
+        **({'nl_zh_runtime': ZH_RUNTIME} if zh_runtime else {}),
         "resume_supported": True,
         "source_verification_supported": True,
         "attempt": lease["attempt"],
@@ -447,7 +449,7 @@ def _lease_view(c: sqlite3.Connection, lease: dict, p: dict | None = None) -> di
 
 
 def clean_progress(raw: dict) -> dict:
-    """只保留"有限数 / 短字符串"，挡住 NaN、Infinity、负数、嵌套对象。
+    """只保留有限数、短字符串和已知布尔字段。
 
     NaN/Infinity 不是合法 JSON，原样入库后再回吐给客户端会让严格解析器崩掉；
     负数或超大值会污染速率统计与分档。
@@ -457,6 +459,8 @@ def clean_progress(raw: dict) -> dict:
         if not isinstance(key, str) or len(key) > 32:
             continue
         if isinstance(val, bool):
+            if key in ("total_known", "finished"):
+                out[key] = val
             continue
         if isinstance(val, (int, float)):
             if isinstance(val, float) and not math.isfinite(val):
@@ -1231,16 +1235,19 @@ def _open_lease(c: sqlite3.Connection, device_id: str, pkg: dict, kind: str,
         target_device = _row(c, 'SELECT * FROM devices WHERE device_id=?', (device_id,))
         if not target_device or not allowed(c, __import__(__name__), target_device, pkg['repo']):
             raise LeaseError('设备未获仓库分配')
+        upgrade = dispatch_control.upgrade(target_device)
+        if upgrade:
+            raise LeaseError(upgrade["upgrade_message"])
     if parts is None:
         device = _row(c, "SELECT * FROM devices WHERE device_id=?", (device_id,)) or {}
         parts = [k for k in missing_parts(pkg) if k in (_wanted_parts(device) or PARTS)]
     if kind in lease_lifetime.ONLINE_KINDS and 'nl' in parts:
         from managed.store import current
-        from nl_language.allocation import required_policy, supports_models
-        from nl_language.store import policy as language_policy
-        if required_policy(language_policy(c, pkg['repo'])) and (
-                not pkg.get('sha256') or not supports_models(current(c, device_id))):
-            raise LeaseError('该仓库的 NL 策略要求源分片校验信息及支持按语言加载模型的客户端')
+        from nl_language.allocation import compatible
+        from nl_language.user_modes import effective
+        language_cfg = effective(c, pkg['repo'], target_device['user_id'])
+        if not compatible(c, target_device, current(c, device_id), pkg, language_cfg):
+            raise LeaseError('该仓库的 NL 策略要求源分片校验信息及可执行指定中英文模型的客户端；请更新客户端并选择跟随中心下发或相同模型')
     from delivery.conflicts import blocked
     unavailable = part_leases.held(c).get((pkg['repo'], pkg['id']), set()) | blocked(c).get((pkg['repo'], pkg['id']), set())
     if not parts or set(parts) & unavailable:
@@ -1308,7 +1315,7 @@ def assign(c: sqlite3.Connection, device: dict, p: dict, on_open=None) -> dict:
     from managed.limits import can_claim
     if not can_claim(c,device['device_id']):
         return None
-    if not dispatch_control.running(c):
+    if not dispatch_control.running(c) or dispatch_control.upgrade(device):
         return _row(c, "SELECT * FROM leases WHERE device_id=? AND kind='active' AND status='open'",
                     (device['device_id'],))
     from managed.store import current as managed_current
@@ -1410,6 +1417,8 @@ def _handshake_impl(c: sqlite3.Connection, p: dict, body: dict, on_open=None,
     previous_device = _row(c, 'SELECT parts FROM devices WHERE device_id=?', (device_id,))
     device, rebound_from = _upsert_device(c, user_id, device_id, client_ver, local_pkgs, hw,
                                           parts_want)
+    from nl_language.user_modes import report_client
+    report_client(c, device, body.get('nl_package_plan_v3', False))
     if isinstance(parts_want, str):
         c.execute('UPDATE devices SET parts_pref=? WHERE device_id=?', (parts_want, device_id))
         device['parts_pref'] = parts_want
@@ -1438,7 +1447,7 @@ def _handshake_impl(c: sqlite3.Connection, p: dict, body: dict, on_open=None,
     lease_lifetime.renew(c, device_id)
     open_leases = _rows(c, "SELECT * FROM leases WHERE device_id=? AND status='open'",
                         (device_id,))
-    open_leases = dispatch_control.offered(c, open_leases)
+    open_leases = dispatch_control.offered(c, open_leases, device)
     policy = _row(c, 'SELECT desired,pause_reason FROM managed_policy WHERE device_id=?', (device_id,))
     return {
         "user_id": user_id,
@@ -1459,6 +1468,7 @@ def _handshake_impl(c: sqlite3.Connection, p: dict, body: dict, on_open=None,
         "workspace": workspace_view(c, device),
         "automation": policy,
         "dispatch": dispatch_control.state(c),
+        **dispatch_control.upgrade(device),
     }
 
 
@@ -1483,15 +1493,17 @@ def _heartbeat_impl(c: sqlite3.Connection, p: dict, body: dict, on_open=None,
     lease_lifetime.expire(c, now)
     c.execute("UPDATE devices SET last_seen=? WHERE device_id=?", (now, device_id))
     renew, rejected = [], []
+    upgrade = dispatch_control.upgrade(device)
     for item in items:
         if not isinstance(item, dict):
             continue
         lease_id = item.get("lease_id")
         if not isinstance(lease_id, str):
             continue
-        lease = _row(c, "SELECT status,device_id FROM leases WHERE lease_id=?", (lease_id,))
+        lease = _row(c, "SELECT status,device_id,kind FROM leases WHERE lease_id=?", (lease_id,))
         if lease is not None and lease["status"] == "open" and lease["device_id"] == device_id:
-            renew.append(lease_id)
+            if not upgrade or lease["kind"] != "prelock":
+                renew.append(lease_id)
             if isinstance(item.get('progress'), dict):
                 from managed.progress import update
                 update(c, __import__(__name__), device, lease_id, item['progress'])
@@ -1500,7 +1512,7 @@ def _heartbeat_impl(c: sqlite3.Connection, p: dict, body: dict, on_open=None,
     lease_lifetime.renew(c, device_id, now, renew)
     open_leases = _rows(c, "SELECT * FROM leases WHERE device_id=? AND status='open'",
                         (device_id,))
-    open_leases = dispatch_control.offered(c, open_leases)
+    open_leases = dispatch_control.offered(c, open_leases, device)
     return {
         "renew": renew,
         "rejected": rejected,
@@ -1509,6 +1521,7 @@ def _heartbeat_impl(c: sqlite3.Connection, p: dict, body: dict, on_open=None,
         "actions": [] if open_leases else ["idle"],
         "lease_id": next((l["lease_id"] for l in open_leases if l["kind"] == "active"), None),
         "dispatch": dispatch_control.state(c),
+        **upgrade,
     }
 
 
@@ -1561,7 +1574,7 @@ def _finish_impl(c: sqlite3.Connection, p: dict, body: dict, ok: bool, on_open=N
         execution_results.record(c,lease_id,body,ok)
         active=assign(c,device,p,on_open=on_open)
         current=_rows(c,"SELECT * FROM leases WHERE device_id=? AND status='open'",(device_id,))
-        current = dispatch_control.offered(c, current)
+        current = dispatch_control.offered(c, current, device)
         return {'ok':True,'local_complete':True,'leases':[_lease_view(c,l,p) for l in current],
                 'lease_id':active['lease_id'] if active else None}
     proof = c.execute('SELECT report_json FROM package_artifacts a INDEXED BY idx_artifact_report JOIN packages p'
@@ -1585,8 +1598,11 @@ def _finish_impl(c: sqlite3.Connection, p: dict, body: dict, ok: bool, on_open=N
             and body.get('fail_kind') == 'incomplete' and report
             and not report.get('conflicts') and not report.get('conflict_count')):
         counts = [report.get('parts', {}).get(part, {}) for part in part_leases.parts(lease)]
-        if (all(v.get('missing') == 0 and v.get('success', 0) > 0 for v in counts)
-                and any(v.get('failed', 0) > 0 for v in counts)):
+        retry = set(report.get('retry_parts', []))
+        quality_retry = bool(retry.intersection(part_leases.parts(lease))
+                             and set(part_leases.parts(lease)).issubset(retry | (verified or set())))
+        if (quality_retry or (all(v.get('missing') == 0 and v.get('success', 0) > 0 for v in counts)
+                and any(v.get('failed', 0) > 0 for v in counts))):
             c.execute("UPDATE lease_artist_reviews SET status='partial' WHERE lease_id=? AND status='force'", (lease_id,))
             # 只解除执行失败触发的暂停，管理员暂停及本轮上限仍由原派工规则处理。
             c.execute("UPDATE managed_policy SET desired='running',pause_reason='',changed_at=?,changed_by='partial_delivery'"
@@ -1610,7 +1626,7 @@ def _finish_impl(c: sqlite3.Connection, p: dict, body: dict, ok: bool, on_open=N
         part_leases.refresh(c, lease['repo'], lease['pkg'])
         active = assign(c, device, p, on_open=on_open) if lease['kind'] != 'offline' else None
         current = _rows(c, "SELECT * FROM leases WHERE device_id=? AND status='open'", (device_id,))
-        current = dispatch_control.offered(c, current)
+        current = dispatch_control.offered(c, current, device)
         return {'ok': True, 'verification_pending': True, 'leases': [_lease_view(c, l, p) for l in current],
                 'lease_id': active['lease_id'] if active else None}
     if ok:
@@ -1685,7 +1701,7 @@ def _finish_impl(c: sqlite3.Connection, p: dict, body: dict, ok: bool, on_open=N
     open_leases = _rows(c, "SELECT * FROM leases WHERE device_id=? AND status='open'",
                         (device_id,))
     return {"ok": True,
-            "leases": [_lease_view(c, l, p) for l in dispatch_control.offered(c, open_leases)],
+            "leases": [_lease_view(c, l, p) for l in dispatch_control.offered(c, open_leases, device)],
             "lease_id": active["lease_id"] if active else None}
 
 
@@ -1882,6 +1898,33 @@ def status(c: sqlite3.Connection, body: dict, p: dict | None = None,
         raise AuthError("secret 类型或长度非法")
     device = _require_device(c, user_id, device_id, secret, read_only=read_only)
     leases = _rows(c, "SELECT * FROM leases WHERE device_id=? AND status='open'", (device_id,))
+    workspace = workspace_view(c, device)
+    requirements = {}
+    if body.get("task_requirements") is True:
+        from nl_language.user_modes import effective
+        from nl_language.allocation import ZH_RUNTIME, required_policy, policy_models
+        from scheduling.repository_settings import configurations
+        configs = configurations(c)
+        for repo in (workspace["repos"] if workspace else scheduling_policies.repo_order(c, device, None)):
+            cfg = effective(c, repo, device['user_id'])
+            requirements[repo] = dict(config=configs.get(repo, {}))
+            if required_policy(cfg):
+                requirements[repo].update(models=policy_models(cfg), zh_ratio=cfg["target_zh_ratio"],
+                                          strategy=cfg["strategy"], policy_version=cfg["policy_version"])
+                if cfg["target_zh_ratio"] > 0:
+                    requirements[repo]["nl_zh_runtime"] = ZH_RUNTIME
+        targets = c.execute(
+            "SELECT a.repo,a.pkg,a.part,a.config FROM part_assignments a JOIN packages p "
+            "ON p.repo=a.repo AND p.id=a.pkg WHERE p.status IN ('available','claimed') AND "
+            "((a.target_type='device' AND a.target_id=?) OR (a.target_type='user' AND a.target_id=?)) "
+            "AND a.config<>'{}' ORDER BY a.repo,a.pkg,a.part", (device_id, user_id))
+        active = {l["repo"]: l["pkg"] for l in leases if l["kind"] == "active"}
+        for target in targets:
+            entry = requirements.get(target["repo"])
+            if entry is None or active.get(target["repo"], target["pkg"]) != target["pkg"]:
+                continue
+            if entry.setdefault("package", target["pkg"]) == target["pkg"]:
+                entry["config"] = {**json.loads(target["config"]), **entry["config"]}
     now = time.time()
     return {
         "user_id": user_id,
@@ -1898,8 +1941,10 @@ def status(c: sqlite3.Connection, body: dict, p: dict | None = None,
         "parts": parts_summary(c),
         # 工作区（2026-11-13，只增）：worker.py show 要能回答"我为什么没活干"。
         # handshake 已经带这份，status 是只读入口，同样不能缺。
-        "workspace": workspace_view(c, device),
+        "workspace": workspace,
+        **({"task_requirements": requirements} if body.get("task_requirements") is True else {}),
         "dispatch": dispatch_control.state(c),
+        **dispatch_control.upgrade(device),
     }
 
 
@@ -2041,6 +2086,8 @@ def finish(c: sqlite3.Connection, p: dict, body: dict, ok: bool, on_open=None,
         response = _finish_impl(c, p, body, ok, on_open, on_event)
         if not response.get('replay'):
             finish_receipts.record(c, body, ok, response)
+        device = _row(c, "SELECT client_ver FROM devices WHERE device_id=?", (body["device_id"],))
+        response.update(dispatch_control.upgrade(device))
         return response
 
 

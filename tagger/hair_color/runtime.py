@@ -10,7 +10,7 @@ from pathlib import Path
 from ..inference.torii_runtime import CONTEXT_PER_SLOT, slot_count
 from ..llama_runtime import find_binary, server_env
 from ..model_loader import wait_ready
-from ..runtime.model_cache import MODELS, WeightFiles
+from ..runtime.model_cache import MODELS
 from ..runtime.processes import spawn_owned
 
 
@@ -79,12 +79,10 @@ class ReviewRuntime:
             raise ValueError("请先在模型管理中安装 llama.cpp")
         binary = Path(binary) if binary else None
         paths = weights + projectors
-        key = "weights:" + str(weights[0].resolve())
-        size = sum(p.stat().st_size for p in paths)
-        _, free, reserve, budget = MODELS._budget()
-        if MODELS.enabled and size <= budget and free - size >= reserve:
-            with MODELS.acquire(key, lambda: WeightFiles(paths), size, lambda v: v.close(), "mapped_weights") as cache:
-                cache.warm()
+        if MODELS.warm_weights(paths):
+            print(f"[tagger] {kind} 权重已映射并预热到主机内存文件缓存")
+        elif MODELS.enabled:
+            print(f"[tagger] 主机内存余量不足，跳过 {kind} 权重预热")
         child_env = dict(os.environ)
         worker_device = "auto"
         if device is not None:

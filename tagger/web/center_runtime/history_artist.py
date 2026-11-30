@@ -12,8 +12,12 @@ from ...text_encoding.settings import TextEncoding
 from ...text_encoding.tokenizer import TrainingText
 
 class ReviewRequired(ValueError):
-    def __init__(self, stats):
+    def __init__(self, stats, *, force=False):
         self.report = {'artist_reinject': stats}
+        if force:
+            super().__init__(f"有 {stats['review_count']} 条画师前缀无法安全分离，相关原文已保留。"
+                             '可选择「仅记录并继续」补报并核验当前分片。')
+            return
         super().__init__(f"另有 {stats['review_count']} 条画师前缀需要人工核对，暂未回传。"
                          '请查看图片 ID 和原文后选择处理方式')
 

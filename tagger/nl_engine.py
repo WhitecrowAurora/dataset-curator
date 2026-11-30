@@ -108,6 +108,14 @@ def missing_weights_hint(model_key: str) -> str:
     )
 
 
+def bound_profile(profile: RunProfile, files: dict) -> RunProfile:
+    from dataclasses import replace
+
+    model = replace(profile.model, gguf=files["gguf"], mmproj=files["mmproj"],
+                    gguf_quants={profile.precision: files["gguf"]})
+    return replace(profile, model=model)
+
+
 def resolve_weights(profile: RunProfile) -> tuple[Path, Path]:
     """把 profile 里的 gguf / mmproj 解析成两个真实文件，缺一个就当场报清楚。
 

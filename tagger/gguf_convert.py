@@ -490,6 +490,7 @@ class ConvertTask:
     f16: Path
     mmproj: Path
     out: Path
+    register: bool = True
     status: str = "running"           # running / done / error / canceled
     stage: str = "准备"
     percent: float = 0.0
@@ -554,7 +555,7 @@ class Converter:
             "log_tail": list(task.log)[-6:],
         }
 
-    def start(self, key: str, target: str = "q6_k") -> dict[str, Any]:
+    def start(self, key: str, target: str = "q6_k", *, source: Path | None = None) -> dict[str, Any]:
         # f16 = 只转不压：产物就是那份中间文件本身，所以它不能算"重名"，
         # 也不能走 resolve_flag（量化档位表里没有 f16 这一项）。
         keep_f16 = target == "f16"
@@ -562,16 +563,18 @@ class Converter:
         ok, reason = capability()
         if not ok:
             raise RuntimeError(reason)
-        src = source_dir(key)
+        src = source or source_dir(key)
         f16, mmproj, out = default_outputs(src, key, target)
         if out == f16 and not keep_f16:
             raise ConfigError("输出和中间文件重名，换个档位再试")
 
         with self._lock:
             if self._task is not None and not self._task.done.is_set():
+                if source is not None:
+                    raise ValueError("已有本地量化任务正在运行")
                 return self._task.state()
             task = ConvertTask(model_key=key, target=target, src=src,
-                               f16=f16, mmproj=mmproj, out=out)
+                               f16=f16, mmproj=mmproj, out=out, register=source is None)
             self._task = task
         threading.Thread(target=self._run, args=(task, flag), daemon=True,
                          name=f"convert-{key}").start()
@@ -620,7 +623,8 @@ class Converter:
                 task.log.append("按 F16 直出，不做量化")
             if task.cancel:
                 return
-            self._register(task)
+            if task.register:
+                self._register(task)
             task.status = "done"
             task.percent = 100.0
             task.stage = "完成"

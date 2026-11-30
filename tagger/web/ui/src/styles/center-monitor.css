@@ -32,6 +32,7 @@
 .center-monitor-status.is-stale { color: var(--lx-warning-text); }
 .center-monitor-status.is-stale i { background: var(--lx-warning); }
 .center-monitor-status small { font-size: 10px; color: var(--lx-text-dim); margin-left: 6px; }
+.center-monitor-diagnosis { margin: 0; padding: 9px 22px; border-bottom: 1px solid var(--lx-rule); background: var(--lx-surface-raised); font-size: 11px; color: var(--lx-text-secondary); }
 .center-monitor-grid { display: grid; grid-template-columns: 0.95fr 1.3fr 1.15fr; }
 .center-monitor-cell { min-width: 0; padding: 22px; }
 .center-monitor-cell + .center-monitor-cell { border-left: 1px solid var(--lx-rule); }
@@ -60,6 +61,9 @@
 .center-monitor-outcomes { display: flex; flex-wrap: wrap; gap: 16px; margin-top: 13px; font-size: 10px; color: var(--lx-text-muted); }
 .center-monitor-outcomes b { margin-left: 4px; font-family: var(--lx-font-mono); font-weight: 400; color: var(--lx-text-secondary); }
 .center-monitor-outcomes .has-failures, .center-monitor-outcomes .has-failures b { color: var(--lx-warning-text); }
+.center-monitor-caption-stats { display: flex; flex-wrap: wrap; gap: 7px 16px; margin-top: 13px; font-size: 10px; color: var(--lx-text-muted); }
+.center-monitor-caption-stats b { margin-left: 4px; font-family: var(--lx-font-mono); font-weight: 400; color: var(--lx-text-secondary); }
+.center-monitor-caption-stats .is-refining, .center-monitor-caption-stats .is-refining b { color: var(--lx-accent-text); }
 .center-monitor-gpu + .center-monitor-gpu { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--lx-rule); }
 .center-monitor-device { display: flex; align-items: baseline; gap: 8px; margin-top: 11px; font-size: 10px; color: var(--lx-text-secondary); }
 .center-monitor-device > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -76,6 +80,15 @@
 .center-monitor-task > div { min-width: 0; }
 .center-monitor-task strong { display: block; font-family: var(--lx-font-mono); font-size: 11px; font-weight: 500; overflow-wrap: anywhere; }
 .center-monitor-task span { display: block; margin-top: 3px; font-size: 10px; color: var(--lx-text-muted); overflow-wrap: anywhere; }
+.center-monitor-prefetch { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px 20px; padding: 12px 22px; border-top: 1px solid var(--lx-rule); }
+.center-monitor-prefetch-task { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1 1 220px; }
+.center-monitor-prefetch-task > svg { flex-shrink: 0; color: var(--lx-accent-text); }
+.center-monitor-prefetch-task > div { min-width: 0; }
+.center-monitor-prefetch-task strong { display: block; font-family: var(--lx-font-mono); font-size: 10px; font-weight: 500; overflow-wrap: anywhere; }
+.center-monitor-prefetch-task span { display: block; margin-top: 3px; font-size: 10px; color: var(--lx-text-muted); }
+.center-monitor-prefetch-progress { flex: 1 1 220px; min-width: 150px; }
+.center-monitor-prefetch-progress > div:first-child { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 6px; font-size: 10px; color: var(--lx-text-muted); }
+.center-monitor-prefetch-progress b { font-family: var(--lx-font-mono); font-weight: 400; color: var(--lx-text-secondary); }
 .center-monitor-parallel { flex-wrap: wrap; gap: 12px; font-size: 10px; color: var(--lx-text-muted); }
 .center-monitor-parallel b { margin-left: 7px; font-family: var(--lx-font-mono); font-weight: 500; color: var(--lx-text); }
 @media (max-width: 900px) {
@@ -86,7 +99,7 @@
   .center-monitor-grid { grid-template-columns: 1fr; }
   .center-monitor-cell { padding: 18px; }
   .center-monitor-cell + .center-monitor-cell { border-left: 0; border-top: 1px solid var(--lx-rule); }
-  .center-monitor-heading, .center-monitor-footer { padding: 14px 18px; }
+  .center-monitor-heading, .center-monitor-footer, .center-monitor-prefetch { padding: 14px 18px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .center-monitor-meter > span { transition: none; }

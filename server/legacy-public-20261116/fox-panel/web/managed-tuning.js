@@ -15,7 +15,9 @@
       metric(parent, (lease.kind === "active" ? "执行租约：" : "预取租约：") + lease.package + " · " + Math.round(lease.beat_ago_s) + " 秒前收到存活心跳"
         + (lease.kind === "active" && lease.beat_ago_s > 120 ? " · 执行心跳已中断，需确认设备是否仍在运行；租约保留以便续做" : ""));
     });
-    if (p.package) metric(parent, "当前分片：" + p.package + (p.package_index ? " · 本轮第 " + p.package_index + " 片" : "") + " · " + (p.phase || "等待进度上报"));
+    var phase = p.nl_language === "zh" ? "中文 NL" : p.nl_language === "en" ? "英文 NL" : p.phase;
+    if (p.package) metric(parent, "当前分片：" + p.package + (p.package_index ? " · 本轮第 " + p.package_index + " 片" : "") + " · " + (phase || "等待进度上报")
+      + (typeof p.stage_total === "number" ? " " + p.stage_done + " / " + p.stage_total : ""));
     if (!s.running) metric(parent, "当前没有执行分片；已保留的租约见上方。");
     if (typeof p.done === "number") {
       metric(parent, "已处理 " + p.done + " 张 · " + (p.total_known ? "总计 " : "已读取 ") + (p.total || 0)

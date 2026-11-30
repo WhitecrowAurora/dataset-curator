@@ -111,7 +111,9 @@
       if (!report) return "未验收";
       var pending = report.source_verification && (report.source_verification.state === "pending" || report.source_verification.state === "failed");
       var conflicts=report.conflict_count===undefined?report.conflicts.length:report.conflict_count;
-      return ["tag", "nl"].map(function (part) { var c = report.parts[part]; return part.toUpperCase() + "：成功 " + c.success + "，排除 " + c.excluded + "，失败 " + c.failed + "，漏项 " + c.missing + " · " + (pending ? "待核验" : report.complete_parts.indexOf(part) >= 0 ? "完成" : "未完成"); }).join("；") + (conflicts ? "；冲突 " + conflicts : "");
+      var tokens = report.nl_token_stats;
+      var tokenText = tokens && tokens.count ? "；NL 平均 " + tokens.average.toFixed(1) + " token；低于 100：" + tokens.below_100 + "/" + tokens.images + "（" + (tokens.below_100_ratio * 100).toFixed(2) + "%；整片超过 " + tokens.max_short_percent + "% 才重发）" + (tokens.pending_redo ? "；待重做短描述 " + tokens.pending_redo + " 张" : "") : "";
+      return ["tag", "nl"].map(function (part) { var c = report.parts[part]; return part.toUpperCase() + "：成功 " + c.success + "，排除 " + c.excluded + "，失败 " + c.failed + "，漏项 " + c.missing + " · " + (pending ? "待核验" : report.complete_parts.indexOf(part) >= 0 ? "完成" : "未完成"); }).join("；") + (conflicts ? "；冲突 " + conflicts : "") + tokenText;
     },
     assign: function (parent, selected, all, done, canWrite, holder) {
       var types = {}, ids = {}, pickers = {}, saving = false;

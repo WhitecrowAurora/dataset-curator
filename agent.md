@@ -78,7 +78,7 @@ Linux/macOS 把 `command` 换成 `<解压目录>/env/linux/bin/python`（或 `py
 
 分发包说明：`pack-dist.bat` 已把 `mcp\` 与 `agent.md` 一起打进 zip，收包的人不用额外下载。
 
-## 4. 工具清单（15 个）
+## 4. 工具清单（16 个）
 
 | 工具 | 干什么 | 对应 API |
 |---|---|---|
@@ -96,6 +96,7 @@ Linux/macOS 把 `command` 换成 `<解压目录>/env/linux/bin/python`（或 `py
 | `tagger_artifacts` | 列可回传产物分片与每片行数 | `GET /api/artifacts` |
 | `tagger_datajob` | 分包 split / 拼接 merge / 封包 pack：`preview/start/list/status/stop` | `/api/datajob*` |
 | `tagger_endpoints` | 从 `/openapi.json` 列出全部路由，可按关键字过滤 | `GET /openapi.json` |
+| `tagger_center_task_setup` | 调度中心任务模型配置：`preview/start/job/unlock`，支持多个 NL 模型与量化组合 | `/api/center/task-setup*` |
 | `tagger_api` | 通用逃生口：任意 `/api/*` 或 `/openapi.json` | 任意 |
 
 所有工具都返回带 `ok` / `status` / `data` 的结构化 JSON；失败时附 `hint`，不要忽略它。
@@ -120,6 +121,8 @@ tagger_job(results/stats) + tagger_artifacts
       ▼
 tagger_datajob(kind=pack) 或 tagger_api 做校验/回收
 ```
+
+调度中心任务模型配置使用 `tagger_center_task_setup(action="preview")` 查看第三步的模型与精度选项。将返回的 `rows` 和 `signature` 传给 `start`，额外准备的权重放在 `weights` 数组中，每项包含 `model` 和 `precision`，可包含多个模型以及同一模型的多个量化等级。额外权重会下载并验证，当前任务使用的中英文模型仍由 `rows` 中对应角色决定。用 `action="job"` 查看准备进度。
 
 1. **探活**：先 `tagger_health`。服务没起就 `tagger_web_start`；它返回 `pid` 与日志路径 `work/mcp-web.log`，这个进程是常驻的，不会随会话退出。
 2. **摸参数**：`tagger_defaults` 给默认值，`tagger_job_form` 的 `spec` 是上次成功跑过的任务，是最好的模板——取出来改几项再提交。
@@ -205,7 +208,7 @@ tagger_datajob(kind=pack) 或 tagger_api 做校验/回收
 2. **同一时刻只允许一个打标任务**，重复创建返回 `409`。建之前先看 `tagger_jobs`。
 3. **长任务是 `202` + 轮询，不是调用即完成**。别把 `tagger_job_start` 的返回当成结果，别为了"刷新"反复重建任务。
 4. **服务重启后内存态会丢**：历史任务只剩盘上快照，`events` 为空、`stats` 空结构是正常现象，不是数据丢了。产物在 `out_dir` 里。
-5. **只读工具随便用；写操作先经用户确认**：`tagger_job_start`、`tagger_service(start)`、`tagger_datajob(start)`、`tagger_api` 里的 POST 下载/上传/安装/登录类端点、`tagger_job` 的 stop/pause/restart。
+5. **只读工具随便用；写操作先经用户确认**：`tagger_job_start`、`tagger_service(start)`、`tagger_datajob(start)`、`tagger_center_task_setup(start)`、`tagger_api` 里的 POST 下载/上传/安装/登录类端点、`tagger_job` 的 stop/pause/restart。
 6. **一律给绝对路径**。后端配置（`configs/tiers.yaml` 等）相对**仓库根**解析；`tagger_web_start` 已经把 cwd 设成 `TAGGER_MCP_ROOT`，命令行手动起服务时要 `cd` 到仓库根。
 7. **密钥别外泄**：`api_key` / `hf_token` / FTP 密码不回显（快照里抹成 `***`），不要在回复里复述，也不要写进聊天记录或日志。
 8. **不要把服务暴露出去**：`tagger_web_start` 的 `host` 保持 `127.0.0.1`；`TAGGER_MCP_URL` 不要指向公网地址。

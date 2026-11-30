@@ -60,6 +60,7 @@ DEFAULTS = {
     **NETWORK_DEFAULTS,
     **download_network.DEFAULTS,
     "wanted": False,
+    "task_setup": {},
     "auto_upload": True,
     "auto_start_on_connect": True,
     "guard": True,
@@ -176,6 +177,10 @@ class Center:
             saved = {}
         cfg = dict(DEFAULTS)
         cfg.update({k: v for k, v in saved.items() if k in DEFAULTS})
+        for language in ("zh", "en"):
+            key = f"nl_{language}_concurrency"
+            if key not in saved:
+                cfg[key] = saved.get("concurrency", cfg[key])
         if "artist_conflict_policy" not in saved and saved.get("ignore_artist_conflicts"):
             cfg["artist_conflict_policy"] = "ignore"
         cfg["ignore_artist_conflicts"] = cfg["artist_conflict_policy"] == "ignore"
@@ -184,6 +189,11 @@ class Center:
 
     def save_config(self, **kw) -> dict:
         cfg = self.config()
+        setup = cfg.get("task_setup") or {}
+        if "task_setup" not in kw and setup and setup.get("identity") == self.identity_key():
+            from .center_runtime.task_setup import model_fields
+            if any(kw.get(k) is not None and kw[k] != cfg[k] for k in model_fields(setup["rows"])):
+                raise ValueError("请在任务快速配置助手中解锁并重新配置模型、精度或模型来源")
         for key in DEFAULTS:
             if key not in kw:
                 continue
@@ -223,6 +233,8 @@ class Center:
 
     def configure(self, **kw) -> dict:
         with self.runtime.lock:
+            if getattr(self, 'task_setup', None) and self.task_setup.running:
+                raise CenterError("正在配置本次任务，请等待加载检查结束")
             if self.runtime.active or self.runtime.preparing or self.running or self.history.running:
                 raise CenterError("请先停止或退出托管，再修改本机配置")
             token, remember = kw.pop("hf_token", None), kw.pop("remember_hf", None)
@@ -251,6 +263,37 @@ class Center:
             data = read(path / ".fox-progress", since=meta.get('started_at', 0))
             if data.get('updated_at'):
                 data['updated_ago_s'] = round(max(0, time.time() - data['updated_at']), 1)
+            from ..storage.atomic import read_json
+            transfer = read_json(path / ".fox-download-progress.json")
+            transfer_updated = transfer.get('updated_at') if isinstance(transfer, dict) else None
+            started_at = meta.get('started_at', 0)
+            if (isinstance(transfer_updated, (int, float)) and isinstance(started_at, (int, float))
+                    and transfer_updated >= started_at):
+                done_bytes = transfer.get('done_bytes', 0)
+                total_bytes = transfer.get('total_bytes', 0)
+                if (isinstance(done_bytes, int) and done_bytes >= 0
+                        and isinstance(total_bytes, int) and total_bytes >= 0):
+                    data.update(download_done_bytes=done_bytes, download_total_bytes=total_bytes,
+                                download_updated_ago_s=round(max(0, time.time() - transfer_updated), 1))
+            prefetch = read_json(root / '.fox-prefetch.json')
+            if (isinstance(prefetch, dict)
+                    and prefetch.get('status') in ('downloading', 'ready', 'failed', 'interrupted')
+                    and all(isinstance(prefetch.get(key), str)
+                            for key in ('lease_id', 'repo', 'package', 'directory'))):
+                prefetch_dir = (root / prefetch['directory']).resolve()
+                if prefetch_dir.is_relative_to(root):
+                    prefetch_progress = read_json(prefetch_dir / '.fox-prefetch-download-progress.json')
+                    download_done = prefetch_progress.get('done_bytes') if isinstance(prefetch_progress, dict) else None
+                    download_total = prefetch_progress.get('total_bytes') if isinstance(prefetch_progress, dict) else None
+                    download_updated = prefetch_progress.get('updated_at') if isinstance(prefetch_progress, dict) else None
+                    prefetch_data = {key: prefetch[key] for key in ('lease_id', 'repo', 'package', 'status')}
+                    if (type(download_done) is int and download_done >= 0
+                            and type(download_total) is int and download_total >= 0):
+                        prefetch_data.update(download_done_bytes=download_done,
+                                             download_total_bytes=download_total)
+                    if isinstance(download_updated, (int, float)):
+                        prefetch_data['download_updated_ago_s'] = round(max(0, time.time() - download_updated), 1)
+                    data['prefetch'] = prefetch_data
             return {**data, **{k: meta[k] for k in ('lease_id', 'repo', 'package', 'package_index') if k in meta}}
         except (OSError, ValueError, TypeError, KeyError):
             return {}
@@ -303,8 +346,16 @@ class Center:
         if execution is not None and cfg.get("lease_execution"):
             from .center_runtime.config import EXECUTION_DEFAULTS
             keys = {*EXECUTION_DEFAULTS, "tag_url", "out_dir"}
-            env[ENV_CONFIG] = json.dumps({k: cfg[k] for k in keys})
+            settings = {k: cfg[k] for k in keys}
+            setup = local.get("task_setup") or {}
+            if setup.get("identity") == self.identity_key():
+                settings["task_setup"] = setup
+            env[ENV_CONFIG] = json.dumps(settings)
         return env
+
+    def identity_key(self):
+        ident = self.identity()
+        return [ident.get(k, "") for k in ("server", "user_id", "device_id")]
 
     # ------------------------------------------------------------ 登录
     def login(self, server: str, user_id: str, secret: str = "", **network) -> dict:
@@ -409,6 +460,8 @@ class Center:
         # 快照放在锁外：snapshot 会去问一次调度中心（连不上最长 6s），
         # 持锁做这件事会把收日志的线程一起堵住，日志全堆在管道里。
         with self.runtime.lock:
+            if getattr(self, 'task_setup', None) and self.task_setup.running:
+                raise CenterError("正在配置本次任务，请等待加载检查结束")
             if getattr(self, 'leases', None) and self.leases.running:
                 raise CenterError('正在释放租约，请等待服务器确认')
             if force_continue and self.runtime.active and not self.runtime.session:
@@ -824,6 +877,7 @@ class Center:
         from ..fox_worker import client_version
         return {
             "client_version": client_version(),
+            "task_setup_fields": self.setup_fields(cfg),
             "running": self.running,
             "last_rc": self._last_rc,
             # 看门狗状态：页面拿它区分"被停了"和"崩了正在等重启"
@@ -853,8 +907,17 @@ class Center:
             "log_path": str(self.log_file.path),
         }
 
+    def setup_fields(self, cfg):
+        setup = cfg.get("task_setup") or {}
+        if setup.get("identity") != self.identity_key():
+            return []
+        from .center_runtime.task_setup import model_fields
+        return list(model_fields(setup["rows"]))
+
     def shutdown(self) -> None:
         try:
+            if getattr(self, 'task_setup', None):
+                self.task_setup.cancel.set()
             wanted = self.runtime.active
             self.stop(report=False)   # 退出路径上没人看快照，别再等一次远端
             self.save_config(wanted=wanted)

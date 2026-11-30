@@ -27,7 +27,8 @@ export function ExecutionStatus({ state, busy = false, onResume, onForceContinue
       <StatusChip tone={stale ? 'warning' : state.running ? 'accent' : 'neutral'}>
         {runtime.pending_action ? '完成当前分片后调整／探测' : retrying ? `执行已中断，${retryIn} 秒后自动恢复` : stale ? '超过 2 分钟没有新进度，请查看日志' : runtime.message || '等待任务'}
       </StatusChip>
-      {runtime.managed?.waiting_reason && <span>{runtime.managed.waiting_reason}</span>}
+      {(state.board.upgrade_message || runtime.managed?.waiting_reason) &&
+        <span>{state.board.upgrade_message || runtime.managed?.waiting_reason}</span>}
       {runtime.active && runtime.managed?.automation?.desired === 'paused' && !state.running && onResume &&
         <button type="button" className="lx-btn-primary" disabled={busy || runtime.preparing} onClick={onResume}>恢复自动接单</button>}
       {state.identity.device_id && onForceContinue && !state.running && !runtime.preparing && !state.history?.running &&

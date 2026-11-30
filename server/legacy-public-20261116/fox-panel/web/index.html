@@ -15,7 +15,7 @@
 <script src="/static/throughput.js" defer></script>
 <script src="/static/automation.js" defer></script>
 <script src="/static/image-statistics.js" defer></script>
-<script src="/static/nl-language.js?v=3" defer></script>
+<script src="/static/nl-language.js?v=4" defer></script>
 <script src="/static/client-versions.js" defer></script>
 <script src="/static/app.js" defer></script>
 <script src="/static/pending-actions.js" defer></script>
@@ -180,7 +180,20 @@
             </fieldset>
             <p id="nl-language-feedback" class="fp-card__hint" role="status" aria-live="polite"></p>
           </form>
-          <p class="fp-nl-language__note">保存后用于新领取的分片；已领取与预锁的任务沿用原计划，同图重试保留语言。配比按成功且可判定为中文或英文的图片调节，混合及无法识别的结果单列。需要新版联网托管客户端和支持中英双语的模型；ToriiGate 目前仅能可靠生成英文，不参与自动配比。已有结果不会重跑。</p>
+          <form id="nl-language-user-form" class="fp-nl-language__form">
+            <fieldset id="nl-language-user-fields" disabled>
+              <legend>指定 ID 的接包语言模式</legend>
+              <label class="fp-field"><span>用户 ID</span><select id="nl-language-user" aria-label="接包模式用户 ID" required></select></label>
+              <label class="fp-field"><span>接包模式</span><select id="nl-language-user-mode" aria-label="接包语言模式">
+                <option value="follow">跟随仓库设置</option>
+                <option value="package">按仓库比例分配整包中文／英文</option>
+              </select></label>
+              <button class="fp-btn fp-btn--primary" type="submit">保存用户模式</button>
+            </fieldset>
+            <p id="nl-language-user-feedback" class="fp-card__hint" role="status" aria-live="polite"></p>
+          </form>
+          <p class="fp-nl-language__note">用户模式适用于该 ID 的所有设备和仓库，比例仍使用各仓库设置。例如中文 30%、英文 70%，整包模式按此概率分配中文包或英文包，每包只用对应模型。未指定英文模型时，整包模式用 ToriiGate-0.5；中文用 Qwen3-VL 8B 非审查版。外部 SGLang 等自定义命令需申报支持整包计划，并按下发语言和模型执行。</p>
+          <p class="fp-nl-language__note">保存后用于新领取的分片；已领取与预锁的任务沿用原计划，同源整包重领保留语言。分片大小不同，整包抽取不保证图片数量严格等于目标比例。已有结果不会重跑；关闭仓库自动配比时，用户整包模式也不生效。</p>
         </section>
         <p class="fp-note" id="ov-note" hidden></p>
         <p class="fp-page__ts fp-card__hint" id="ov-ts"></p>

@@ -15,9 +15,9 @@ from .models import qwen_predict
 TORII_SYSTEM = "You are image captioning expert. Describe user's picture according to requested format and instructions."
 # Minthy/ToriiGate-0.5 scripts/prompts.py，固定 revision 7d6b237af26e69f6ee9b381fe7beb3340cecabae，MIT。
 _TORII_JSON_EXAMPLE = '''{
-  "General": "Briefly describe the overall composition and setting.",
-  "character_1": "Describe the first visible human or humanlike character.",
-  "image_effects": "Describe distinct visual effects, or None.",
+  "General": "Describe the main visible subjects, setting, composition, and lighting.",
+  "character_1": "Describe the character's appearance, clothing, pose, expression, and visible action.",
+  "image_effects": "Briefly describe distinct visual effects, or None.",
   "texts": "Quote a short prominent legible phrase, briefly note dense text, or None.",
   "watermarks": "Briefly note a visible watermark without identifying its author, or None."
 }'''
@@ -26,7 +26,7 @@ TORII_PROMPT = f'''# Captioning format:
 
 Return exactly one valid JSON object and nothing else. Use double-quoted keys and string values; do not add Markdown fences, comments, ellipses, or trailing commas. Use this shape:
 {_TORII_JSON_EXAMPLE}
-Add one character_N field for each clearly visible human or humanlike character; omit character fields when none are present. Do not put a guessed name in a key. Keep descriptions concise and literal. Use "None" for absent image_effects, texts, or watermarks.
+Add one character_N field for each clearly visible human or humanlike character; omit character fields when none are present. Do not put a guessed name in a key. Use complete, informative sentences that cover visible details without repetition. Keep descriptions literal. Use "None" for absent image_effects, texts, or watermarks.
 
 # Characters on picture:
 Do not guess names for characters, artists, series or studios. Do not infer authorship from a signature or watermark. The annotation system adds any trusted artist metadata separately; do not write artist attribution or an artist-style prefix yourself.

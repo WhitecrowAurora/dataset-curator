@@ -26,7 +26,6 @@ export function ArtistReview({ notice, refresh }: { notice: CenterBrief['artist_
     setError('')
     try {
       await api.centerArtistReview(key, policy)
-      setDismissed(key)
       await refresh()
     } catch (e) { setError(e instanceof Error ? e.message : String(e)) }
     finally { setBusy(false) }
@@ -46,8 +45,8 @@ export function ArtistReview({ notice, refresh }: { notice: CenterBrief['artist_
         <p className="my-2 select-all break-words font-mono">{ids.join('、')}</p>
         {review.review_samples.map(r => <p key={r.image_id + r.part} className="mt-1 break-all">{r.image_id} · {r.part.toUpperCase()} · {r.existing_prefix} → {r.artists.join('、')}</p>)}
       </details>
-      <p className="mb-4 text-xs text-lx-muted">选择「仅记录并继续」会保留冲突项的原文。两种处理都会继续核验分片。</p>
-      {error && <p role="alert" className="mb-3 text-xs text-lx-warning">{error}</p>}
+      <p className="mb-4 text-xs text-lx-muted">选择「仅记录并继续」会保留冲突项的原文，并继续核验分片。</p>
+      {(error || notice.message) && <p role="status" className="mb-3 break-words text-xs text-lx-warning">{error || notice.message}</p>}
       <div className="flex flex-wrap justify-end gap-2">
         <button className="lx-btn-ghost" autoFocus disabled={busy} onClick={() => setDismissed(key)}>暂不处理</button>
         <button className="lx-btn-ghost" disabled={busy} onClick={() => void resolve('ignore')}>仅记录并继续</button>

@@ -29,7 +29,9 @@ def fit(text, prefix, value, tags=''):
                 else: hi = middle - 1
             text = text[:lo].rstrip()
             while count(text) > limit: text = text[:-1].rstrip()
-    value['training_text'] = {**metadata, 'tokens': count(text), 'limit': limit, 'target': 384,
+    value['training_text'] = {**metadata, 'tokens': count(text),
+                              'caption_tokens': len(tokenizer.encode(text, add_special_tokens=False).ids),
+                              'limit': limit, 'target': 384,
                               'over_target': count(text) > 384,
                               'artist_reinject_tokenizer': dict(repo=REPO, revision=REVISION, sha256=SHA256)}
     return text

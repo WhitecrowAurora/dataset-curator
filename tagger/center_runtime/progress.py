@@ -8,8 +8,13 @@ from pathlib import Path
 
 from ..storage.atomic import write_json
 
+STAGE_PATH_ENV = "FOXLABEL_STAGE_PROGRESS"
 FIELDS = ("done", "total", "phase", "total_known", "successful", "failed", "skipped",
-          "rate_per_s", "elapsed_s", "updated_at", "image_id", "tag", "nl", "finished")
+          "rate_per_s", "elapsed_s", "updated_at", "image_id", "tag", "nl", "finished",
+          "nl_language", "nl_model", "stage_done", "stage_total", "nl_training_tokens",
+          "nl_training_samples", "nl_below_120", "shard_nl_training_tokens",
+          "shard_nl_training_samples", "shard_nl_below_120", "refining",
+          "refine_done", "refine_total")
 
 
 def read(path: Path, *, since: float = 0) -> dict:
@@ -20,6 +25,53 @@ def read(path: Path, *, since: float = 0) -> dict:
         return {k: data[k] for k in FIELDS if k in data} if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+class LanguageProgress:
+    """分片用 NL 去重计数，TAG 单独显示阶段进度。"""
+
+    def __init__(self, output, total, routes, skipped, *, tag, models=None):
+        self.path = output / ".fox-progress"
+        self.stage_path = output / ".fox-stage-progress"
+        self.total = total
+        self.targets = dict(routes)
+        self.models = dict(models or {})
+        if tag:
+            self.targets["tag"] = total
+        self.skipped = skipped
+        self.stages = {}
+        self.started = time.time()
+
+    def snapshot(self, part, language, data=None):
+        key = language or part
+        if data is not None:
+            self.stages[key] = data
+        stage = data or {}
+        nl = [value for lang, value in self.stages.items() if lang != "tag"]
+        successful = sum(value["successful"] for value in nl)
+        failed = sum(value["failed"] for value in nl)
+        skipped = self.skipped + sum(value["skipped"] for value in nl)
+        token_fields = ("nl_training_tokens", "nl_training_samples", "nl_below_120",
+                        "shard_nl_training_tokens", "shard_nl_training_samples",
+                        "shard_nl_below_120", "refine_done", "refine_total")
+        token_stats = {field: sum(int(value.get(field, 0) or 0) for value in nl)
+                       for field in token_fields}
+        now = time.time()
+        payload = dict(phase=part, nl_language=language, nl_model=self.models.get(language, ""),
+                       done=successful + failed + skipped,
+                       total=self.total, total_known=True, successful=successful, failed=failed,
+                       skipped=skipped, stage_done=stage.get("done", 0), stage_total=self.targets.get(key, 0),
+                       rate_per_s=stage.get("rate_per_s", 0), elapsed_s=round(now - self.started, 1),
+                       updated_at=stage.get("updated_at", now), image_id=stage.get("image_id", ""),
+                       **token_stats, refining=any(bool(value.get("refining")) for value in nl),
+                       finished=all(
+                           self.stages.get(route, {}).get("finished")
+                           and self.stages[route]["done"] == total for route, total in self.targets.items()))
+        try:
+            write_json(self.path, payload)
+        except OSError:
+            pass
+        return payload
 
 
 class ProgressWriter:
@@ -43,10 +95,13 @@ class ProgressWriter:
 
     def __call__(self, kind, task, outcome, stats):
         with self.lock:
-            if task is not None:
+            is_refinement = str(kind).startswith("refinement_")
+            if task is not None and not is_refinement:
                 self.parts.settle(kind, task, outcome, parts=("tag", "nl") if self.mode == "both" else (self.mode,))
                 if self.totals:
                     self.totals.record(kind, task, outcome)
+            if kind in ("refinement_started", "refinement_finished"):
+                self.last = 0.0
             self._write(stats, task)
 
     def _write(self, stats, task=None, *, final=False):
@@ -71,6 +126,14 @@ class ProgressWriter:
                    "skipped": max(0, done - stats.done - stats.failed),
                    "elapsed_s": round(elapsed, 1), "rate_per_s": round(max(0, stats.done - getattr(stats, 'cached', 0)) / elapsed, 3),
                    "updated_at": now, "image_id": self.image_id, "finished": final,
+                   "nl_training_tokens": stats.nl_training_tokens,
+                   "nl_training_samples": stats.nl_training_samples,
+                   "nl_below_120": stats.nl_below_120,
+                   "shard_nl_training_tokens": stats.shard_nl_training_tokens,
+                   "shard_nl_training_samples": stats.shard_nl_training_samples,
+                   "shard_nl_below_120": stats.shard_nl_below_120,
+                   "refining": stats.refining, "refine_done": stats.refine_done,
+                   "refine_total": stats.refine_total,
                    **{part: parts[part] for part in (("tag", "nl") if self.mode == "both" else (self.mode,))}}
         try:
             write_json(self.path, payload)

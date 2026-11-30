@@ -511,7 +511,9 @@ class Store:
     def conn(self, *, read_only: bool = False) -> sqlite3.Connection:
         wait_ms = int(os.environ.get("FOXLABEL_DB_TIMEOUT_MS", "15000"))
         path = self.db_path.resolve().as_uri() + "?mode=ro" if read_only else self.db_path
-        c = sqlite3.connect(path, uri=read_only, timeout=wait_ms / 1000, isolation_level=None)
+        # 写语句可能绑定整片 JSON；缓存语句会连同大参数一起保留到连接关闭。
+        c = sqlite3.connect(path, uri=read_only, timeout=wait_ms / 1000,
+                            isolation_level=None, cached_statements=128 if read_only else 0)
         try:
             c.row_factory = sqlite3.Row
             if not read_only:
@@ -3850,7 +3852,9 @@ class ApiHandler(BaseHTTPRequestHandler):
                     if repo is not None and not c.execute('SELECT 1 FROM repos WHERE repo=?', (repo,)).fetchone():
                         raise ValueError('仓库未登记')
                     result = language_summary(c, repo)
-                    return self._json(200, dict(ok=True, repos=[result] if repo else result['repos']))
+                    from nl_language.user_modes import view as language_users
+                    return self._json(200, dict(ok=True, repos=[result] if repo else result['repos'],
+                                                users=language_users(c)))
                 finally:
                     c.close()
             if sub == 'image-review':
@@ -4423,6 +4427,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             elif action == "leaderboard":
                 from reporting.leaderboard import view
                 res = view(c, v3, body)
+                language_stats = self.store.monitor.view().get("project", {}).get("language_stats", {})
+                res["tag_language_stats"] = language_stats.get("tag")
             elif action == "queue":
                 res = assignments.queue_mode(c,v3,body)
             elif action == "offline-status":

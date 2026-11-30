@@ -6,12 +6,14 @@ import { AdvancedSettings } from '../ui/FormSections'
 import { ENGINE_LABELS, TORII_MODEL, enginePrecisions } from '../../lib/nlEngines'
 import { PRECISION_LABELS } from '../../lib/setup'
 import { ConcurrencyControl } from '../ui/ConcurrencyControl'
+import { LanguageModels } from './LanguageModels'
 
 export const DEFAULT_EXECUTION: CenterExecution = {
   hosting_mode: 'passive', allow_remote_tag_batch: false, allow_remote_concurrency: false,
   inference_source: 'local', tag_backend: 'wd-eva02',
   tag_device: 'auto', tag_precision: 'tf32', tag_batch: 0, nl_engine: 'llamacpp',
-  nl_model: '', nl_device: 'auto', nl_precision: 'f16', served_name: 'tagger',
+  nl_model: '', nl_zh_model: '', nl_en_model: '', nl_zh_concurrency: 0, nl_en_concurrency: 0,
+  nl_device: 'auto', nl_precision: 'f16', served_name: 'tagger',
   concurrency: 0, max_model_len: 0, gpu_mem: 0, auto_download: true, auto_quantize: false,
   stop_service: true, resume_on_startup: false,
 }
@@ -26,11 +28,11 @@ type ExecutionSettingsProps = {
   disabled: boolean; token: string; onToken: (value: string) => void;
   remember: boolean; onRemember: (value: boolean) => void; tokenSet: boolean; onClear: () => void;
   offline?: boolean;
-  modelsOnly?: boolean
+  modelsOnly?: boolean; setupFields?: string[]
 }
 
 export function ExecutionSettings({ value, onChange, mode, disabled, token, onToken,
-  remember, onRemember, tokenSet, onClear, offline = false, modelsOnly = false }: ExecutionSettingsProps) {
+  remember, onRemember, tokenSet, onClear, offline = false, modelsOnly = false, setupFields = [] }: ExecutionSettingsProps) {
   const [catalog, setCatalog] = useState<CenterOptions | null>(null)
   const [error, setError] = useState('')
   const torii = value.nl_model === TORII_MODEL
@@ -39,11 +41,11 @@ export function ExecutionSettings({ value, onChange, mode, disabled, token, onTo
     api.centerOptions().then(setCatalog).catch((e) => setError(String(e)))
   }, [])
   useEffect(() => {
-    if (!disabled && value.inference_source === 'local' && value.nl_engine === 'native'
+    if (!disabled && !setupFields.includes('nl_precision') && value.inference_source === 'local' && value.nl_engine === 'native'
       && !enginePrecisions(value.nl_engine).includes(value.nl_precision)) {
       onChange({ ...value, nl_precision: 'q6' })
     }
-  }, [value, onChange, disabled])
+  }, [value, onChange, disabled, setupFields])
   const put = <K extends keyof CenterExecution>(key: K, v: CenterExecution[K]) =>
     onChange({ ...value, [key]: v })
   const device = (key: 'tag_device' | 'nl_device') => (
@@ -72,7 +74,7 @@ export function ExecutionSettings({ value, onChange, mode, disabled, token, onTo
       <SettingRow label="TAG 模型" notice={mode === 'tag' && value.tag_backend === 'none'
         ? '只出 TAG 时需要选择一个分类模型。' : catalog && value.tag_backend !== 'none'
           && !catalog.tag_models.some((m) => m.backend === value.tag_backend) ? '当前模型已不在清单中，请重新选择。' : ''}>
-        <select className="lx-select text-xs" value={value.tag_backend} disabled={disabled}
+        <select className="lx-select text-xs" value={value.tag_backend} disabled={disabled || setupFields.includes('tag_backend')}
           aria-label="TAG 模型" onChange={(e) => put('tag_backend', e.target.value)}>
           {(catalog?.tag_models ?? [{ backend: 'wd-eva02', ready: false }]).map((m) =>
             <option key={m.backend} value={m.backend}>{m.backend}</option>)}
@@ -87,7 +89,7 @@ export function ExecutionSettings({ value, onChange, mode, disabled, token, onTo
           <SettingRow label="TAG 设备">{device('tag_device')}</SettingRow>
           <SettingRow label="TAG 计算精度">
             <ChoiceGrid options={['tf32', 'fp32', 'bf16', 'fp16']} value={value.tag_precision}
-              onChange={(v) => put('tag_precision', v)} disabled={disabled} size="sm"
+              onChange={(v) => put('tag_precision', v)} disabled={disabled || setupFields.includes('tag_precision')} size="sm"
               className="grid-cols-4" ariaLabel="TAG 计算精度" renderLabel={(v) => v.toUpperCase()} />
           </SettingRow>
         </AdvancedSettings>
@@ -95,24 +97,28 @@ export function ExecutionSettings({ value, onChange, mode, disabled, token, onTo
     </>}
     {mode !== 'tag' && <>
       {value.inference_source === 'local' && <>
+        {!offline && <LanguageModels value={value} onChange={onChange} catalog={catalog} disabled={disabled} setupFields={setupFields} />}
         <SettingRow label="NL 引擎" notice={catalog?.engine_status?.[value.nl_engine]?.available === false
           ? catalog.engine_status[value.nl_engine].reason : ''}>
           <ChoiceGrid options={torii ? ['llamacpp', 'native'] as const : ['llamacpp', 'vllm', 'native'] as const} value={value.nl_engine}
-            onChange={(v) => onChange({ ...value, nl_engine: v, nl_precision: torii || v === 'native' ? 'q6' : v === 'llamacpp' ? 'f16' : 'bf16',
-              concurrency: torii ? 0 : value.concurrency,
+            optionDisabled={v => setupFields.includes('nl_precision') && (!enginePrecisions(v).includes(value.nl_precision) && !(v === 'native' && value.nl_precision === 'f16'))}
+          onChange={(v) => onChange({ ...value, nl_engine: v,
+            nl_zh_concurrency: Math.min(value.nl_zh_concurrency || 0, v === 'native' ? 256 : 64),
+            nl_en_concurrency: Math.min(value.nl_en_concurrency || 0, v === 'native' ? 256 : 64),
+            nl_precision: setupFields.includes('nl_precision') ? value.nl_precision : torii || v === 'native' ? 'q6' : v === 'llamacpp' ? 'f16' : 'bf16',
               nl_device: v === 'vllm' && value.nl_device === 'cpu' ? 'auto' : value.nl_device })}
             disabled={disabled} size="sm" className="grid-cols-2" ariaLabel="NL 引擎"
             renderLabel={(v) => ENGINE_LABELS[v]} />
         </SettingRow>
-        <SettingRow label="NL 模型" notice={catalog && value.nl_model && !catalog.nl_models.some((m) => m.key === value.nl_model)
+        <SettingRow label={offline ? 'NL 模型' : '默认 NL 模型（无语言计划）'} notice={catalog && value.nl_model && !catalog.nl_models.some((m) => m.key === value.nl_model)
           ? '当前模型已不在清单中，请重新选择，或选择按显存自动选择。' : ''}>
-          <select className="lx-select text-xs" value={value.nl_model} disabled={disabled}
+          <select className="lx-select text-xs" value={value.nl_model} disabled={disabled || setupFields.includes('nl_model')}
             aria-label="NL 模型" onChange={(e) => {
               const key = e.target.value
               onChange(key === TORII_MODEL ? { ...value, nl_model: key, nl_precision: 'q6',
                 nl_engine: value.nl_engine === 'vllm' ? 'llamacpp' : value.nl_engine,
                 tag_backend: value.tag_backend === 'none' && mode === 'both' ? 'pixai' : value.tag_backend,
-                concurrency: 0, gpu_mem: 0, auto_quantize: false } : { ...value, nl_model: key })
+                gpu_mem: 0, auto_quantize: false } : { ...value, nl_model: key })
             }}>
             <option value="">自动</option>
             {catalog?.nl_models.map((m) => <option key={m.key} value={m.key}>
@@ -120,6 +126,7 @@ export function ExecutionSettings({ value, onChange, mode, disabled, token, onTo
             </option>)}
           </select>
         </SettingRow>
+        {!offline && <p className="text-xs text-lx-dim">未下发语言计划的任务使用默认模型、引擎和并发。</p>}
         {torii && <p className="text-xs text-lx-dim">当前 Torii Q6_K 权重支持 lulynx 和 llama.cpp。</p>}
         <AdvancedSettings title="高级：描述设备与显存">
           <SettingRow label="NL 设备">{device('nl_device')}</SettingRow>
@@ -128,7 +135,7 @@ export function ExecutionSettings({ value, onChange, mode, disabled, token, onTo
           </SettingRow>}
           <SettingRow label="NL 权重量化精度">
             <ChoiceGrid options={torii ? ['q6'] : enginePrecisions(value.nl_engine)}
-              value={value.nl_precision} onChange={(v) => put('nl_precision', v)} disabled={disabled}
+              value={value.nl_precision} onChange={(v) => put('nl_precision', v)} disabled={disabled || setupFields.includes('nl_precision')}
               size="sm" ariaLabel="NL 权重量化精度" renderLabel={(v) => LABELS[v] ?? v} />
           </SettingRow>
           {!torii && value.nl_engine !== 'native' && <SettingRow label="NL 显存比例" help="范围 0.1~0.98"
@@ -137,13 +144,14 @@ export function ExecutionSettings({ value, onChange, mode, disabled, token, onTo
           </SettingRow>}
         </AdvancedSettings>
       </>}
+      {value.inference_source === 'existing' && !offline && <p className="text-xs text-lx-warning">已有单模型服务无法自动切换中英文模型。需要中心语言任务时，请切换为本机服务并准备所需模型。</p>}
       <SettingRow label="服务模型名" help="需与服务端模型名一致"
         notice={!value.served_name.trim() ? '请填写服务模型名；本机启动可使用 tagger。' : ''}>
         <input className="lx-input text-xs" value={value.served_name} disabled={disabled}
           aria-invalid={!value.served_name.trim()}
           aria-label="服务模型名" onChange={(e) => put('served_name', e.target.value)} />
       </SettingRow>
-        <SettingRow label="NL 并发" help={localTorii ? (value.nl_engine === 'native'
+        <SettingRow label={offline ? 'NL 并发' : '默认 NL 并发（无语言计划）'} help={localTorii ? (value.nl_engine === 'native'
           ? 'native 支持 1~256（自动为 2）' : 'llama.cpp 支持 1~64（自动为 2）；并发越大越占显存，可用并发探测选档') : undefined}>
           {torii && (value.nl_engine === 'native' || value.nl_engine === 'llamacpp')
             ? <ConcurrencyControl value={value.concurrency} onChange={(v) => put('concurrency', v)}

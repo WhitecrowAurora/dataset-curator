@@ -21,7 +21,17 @@ def incomplete_detail(report, assigned):
         reasons = report.get('local_failure_reasons', {}).get(part, [])
         if counts.get('failed') and reasons:
             details[-1] += '。本机失败记录：' + '、'.join(f'{reason[:90]} ×{count}' for reason, count in reasons)
+    tokens = report.get('nl_token_stats') or {}
+    if 'nl' in assigned and tokens.get('pending_redo'):
+        details.append(f"短描述占整片 {tokens['below_100_ratio']:.2%}，超过 {tokens['max_short_percent']}%；"
+                       f"中心已安排 {tokens['pending_redo']} 张短描述重做，合格结果保留")
     return '文件已上传，逐图验收未通过：' + '；'.join(details) if details else ''
+
+
+def requested_retry(report, assigned):
+    retry = set(report.get('retry_parts', []))
+    return bool(retry.intersection(assigned) and set(assigned).issubset(
+        retry | set(report.get('complete_parts', []))))
 
 
 def partially_labeled(report, assigned):
@@ -32,13 +42,51 @@ def partially_labeled(report, assigned):
             and any(c.get('failed', 0) > 0 for c in counts))
 
 
-def deliver_with_retry(cfg, lease, out_dir, stop, *, artist_policy, log):
+def review_local_completion(lease, out_dir, assigned, source=None):
+    """确认当前租约要交付的分项已在本机逐图完成。"""
+    assigned = list(dict.fromkeys(part for part in assigned if part in ('tag', 'nl')))
+    try:
+        from .center_runtime.artifacts import inspect
+        inspection = inspect(lease, out_dir, source)
+        _, digest, _, _, _, report = inspection
+    except Exception as exc:
+        report = {"complete_parts": [], "verification_error": f"{type(exc).__name__}: {exc}"}
+        missing = assigned or ['tag', 'nl']
+        inspection = None
+    else:
+        report = {**report, "source_sha256": digest}
+        missing = [part for part in assigned if part not in report.get('complete_parts', [])]
+        if not assigned:
+            missing = ['tag', 'nl']
+            report["verification_error"] = "没有可核对的租约分项"
+    report["assigned_parts"] = assigned
+    report["local_complete"] = not missing
+    return report, missing, inspection
+
+
+def local_incomplete_detail(report, missing):
+    error = report.get('verification_error')
+    if error:
+        return f"本地完整性复核无法确认：{error}"
+    details = []
+    for part in missing:
+        counts = report.get('parts', {}).get(part, {})
+        conflicts = sum(f': {part} ' in message for message in report.get('conflicts', []))
+        details.append(
+            f"{part.upper()} 成功 {counts.get('success', 0)}，排除 {counts.get('excluded', 0)}，"
+            f"失败 {counts.get('failed', 0)}，缺项 {counts.get('missing', 0)}"
+            + (f"，正文冲突 {conflicts} 条" if conflicts else "")
+        )
+    return "本地完整性复核未通过：" + '；'.join(details)
+
+
+def deliver_with_retry(cfg, lease, out_dir, stop, *, artist_policy, log, inspection=None):
     from .center_runtime.delivery_state import failed
 
     delay = 1
     while not stop.is_set():
         try:
-            return deliver(cfg, lease, out_dir, artist_policy=artist_policy)
+            return deliver(cfg, lease, out_dir, artist_policy=artist_policy, inspection=inspection)
         except BlobClientError as exc:
             if exc.permanent:
                 raise
@@ -49,7 +97,8 @@ def deliver_with_retry(cfg, lease, out_dir, stop, *, artist_policy, log):
     raise BlobClientError("当前租约已不可继续使用，未提交的产物保留在本地", code=409)
 
 
-def deliver(cfg: dict, lease: dict, out_dir: Path, *, budget=None, source=None, artist_policy='pause', track=True):
+def deliver(cfg: dict, lease: dict, out_dir: Path, *, budget=None, source=None, artist_policy='pause',
+            track=True, inspection=None):
     from .center_runtime.delivery_state import save
     if track:
         save(out_dir, lease, 'uploading')
@@ -62,7 +111,7 @@ def deliver(cfg: dict, lease: dict, out_dir: Path, *, budget=None, source=None, 
     if lease.get("resume_supported"):
         from .center_runtime.artifacts import prepare, request
         reasons = {}
-        for path in prepare(lease, out_dir, source, failure_reasons=reasons):
+        for path in prepare(lease, out_dir, source, failure_reasons=reasons, inspection=inspection):
             report = client.upload(path)
             if not report.ok:
                 raise BlobClientError(report.error, code=report.error_code, report=report.error_report)

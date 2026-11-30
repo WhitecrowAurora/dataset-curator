@@ -54,8 +54,11 @@ def finalize(c,repo,pkg,sha,report,device_id=None):
                    (repo,pkg,sha,device_id) if device_id else (repo,pkg,sha)).fetchall()
     complete=set(report.get('complete_parts',[]))
     for row in rows:
-        full=set(json.loads(row['parts_json'])).issubset(complete)
-        if not full and device_id is None:
+        assigned=set(json.loads(row['parts_json']))
+        full=assigned.issubset(complete)
+        retry=set(report.get('retry_parts',[]))
+        quality_retry=bool(assigned & retry and assigned.issubset(complete | retry))
+        if not full and device_id is None and not quality_retry:
             continue
         for part in set(json.loads(row['parts_json'])) & complete:
             c.execute(f"UPDATE packages SET {part}_status='done',{part}_by=? WHERE repo=? AND id=?",

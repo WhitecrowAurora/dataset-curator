@@ -73,7 +73,8 @@ def resume(cfg, lease, output, source):
     if (rows or data.get('sha256')) and hashlib.sha256(encoded.encode()).hexdigest() != data.get("sha256"):
         raise ValueError("续作产物 SHA256 不匹配")
     from ..verification.source import source_ids
-    normalized, report = reconcile(source_ids(source), rows)
+    expected = source_ids(source)
+    normalized, report = reconcile(expected, rows)
     if report["conflicts"]:
         raise ValueError("续作产物有内容冲突")
     assigned = lease.get('assigned_parts') or lease.get('missing_parts') or ['tag', 'nl']
@@ -84,6 +85,7 @@ def resume(cfg, lease, output, source):
                   r['outcomes'].get(part, {}).get('status') == 'excluded'] for part in ('tag', 'nl')}
     # 校验成功后一次替换两侧正文、决议和完成清单；空快照也覆盖旧快照。
     write_json(output / NAME, {'rows': normalized, 'resolutions': decisions, 'done': done})
+    return expected
 
 
 def inspect(lease, output, source=None):
@@ -121,8 +123,8 @@ def inspect(lease, output, source=None):
     return source, digest.hexdigest(), expected, rows, normalized, report
 
 
-def prepare(lease, output, source=None, *, failure_reasons=None):
-    source, digest, expected, rows, normalized, report = inspect(lease, output, source)
+def prepare(lease, output, source=None, *, failure_reasons=None, inspection=None):
+    source, digest, expected, rows, normalized, report = inspection or inspect(lease, output, source)
     if failure_reasons is not None:
         from collections import Counter
         for part in ('tag', 'nl'):

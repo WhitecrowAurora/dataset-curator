@@ -1708,6 +1708,7 @@ export type CenterBoard = {
   last_updated_ago?: number
   reason?: string
   status?: string
+  upgrade_message?: string
   tier?: string
   leases?: CenterLease[]
   /** 老服务端没有这项 → undefined，顶部不显示余量而不是显示 0 */
@@ -1753,6 +1754,10 @@ export type CenterExecution = {
   tag_batch: number
   nl_engine: 'llamacpp' | 'vllm' | 'native'
   nl_model: string
+  nl_zh_model: '' | 'qwen3vl-8b' | 'qwen3vl-8b-abliterated'
+  nl_en_model: '' | 'torii-gate-0.5' | 'qwen3vl-8b' | 'qwen3vl-8b-abliterated'
+  nl_zh_concurrency: number
+  nl_en_concurrency: number
   nl_device: string
   nl_precision: string
   served_name: string
@@ -1769,7 +1774,7 @@ export type CenterOptions = {
   engines: string[]
   engine_status?: Record<string, { available: boolean; reason: string; installable?: boolean }>
   tag_models: { backend: string; ready: boolean; repo: string }[]
-  nl_models: { key: string; title?: string; configured_path?: string; ready: boolean; raw_ready: boolean; gguf_quants?: Record<string, string> }[]
+  nl_models: { key: string; title?: string; configured_path?: string; ready: boolean; raw_ready: boolean; gguf_ready?: string[] | boolean; gguf_quants?: Record<string, string> }[]
 }
 
 export type CenterConfig = CenterExecution & {
@@ -1816,7 +1821,17 @@ export type CenterIdentity = {
 }
 
 export type CenterLeaderboard = {
-  repositories: { repo: string; entries: { user_id: string; packages: number; rate_per_s?: number | null }[] }[]
+  tag_language_stats?: {
+    status: 'disabled' | 'error' | 'calculating' | 'ready' | 'no_data'
+    counts: { zh: number; en: number; mixed: number; other: number; unknown: number }
+    ratios: { zh: number | null; en: number | null; mixed: number | null; other: number | null; unknown: number | null }
+    denominator: number
+    coverage: { snapshots: number; cached: number; pending: number; errors: number }
+  } | null
+  repositories: {
+    repo: string
+    entries: { user_id: string; packages: number; rate_per_s?: number | null }[]
+  }[]
 }
 
 export type CenterConnection = {
@@ -1831,6 +1846,7 @@ type ArtistConflictReport = {
 }
 
 export type CenterState = {
+  task_setup_fields?: string[]
   client_version?: string
   totals?: { successful: number; skipped: number; failed: number }
   live_duty?: LiveDuty | null
@@ -1862,7 +1878,14 @@ export type CenterState = {
     probe?: { error?: string; sample_count?: number; recommended?: { concurrency?: number; tag_batch?: number }; rows?: { field: string; actual?: number; rate_per_s?: number; error?: string }[] }
   }
   progress: { done?: number; total?: number; total_known?: boolean; phase?: string; package?: string; repo?: string;
-    successful?: number; failed?: number; skipped?: number; rate_per_s?: number; updated_ago_s?: number; image_id?: string; package_index?: number }
+    successful?: number; failed?: number; skipped?: number; rate_per_s?: number; updated_ago_s?: number; image_id?: string; lease_id?: string; package_index?: number;
+      finished?: boolean; nl_language?: 'zh' | 'en' | ''; nl_model?: string; stage_done?: number; stage_total?: number;
+      nl_training_tokens?: number; nl_training_samples?: number; nl_below_120?: number;
+      shard_nl_training_tokens?: number; shard_nl_training_samples?: number; shard_nl_below_120?: number;
+      refining?: boolean; refine_done?: number; refine_total?: number;
+      download_done_bytes?: number; download_total_bytes?: number; download_updated_ago_s?: number;
+      prefetch?: { lease_id: string; repo: string; package: string; status: string;
+        download_done_bytes?: number; download_total_bytes?: number; download_updated_ago_s?: number } }
   running: boolean
   /** 上一轮进程的退出码；null = 还没跑过 */
   last_rc: number | null

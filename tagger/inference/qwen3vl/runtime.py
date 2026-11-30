@@ -139,6 +139,21 @@ def specification(profile, *, slots=None, served_name="tagger", decode_attention
             "temperature": profile.temperature, "top_p": profile.top_p, "max_tokens": profile.max_tokens}
 
 
+def weight_paths(spec):
+    """返回当前 Qwen 配置实际读取的权重文件，供启动器预热主机文件缓存。"""
+    if spec.get("gguf"):
+        return tuple(Path(path).resolve() for path in (spec["gguf"], spec["mmproj"]) if path)
+
+    root = Path(spec["model_dir"]).resolve()
+    index = root / "model.safetensors.index.json"
+    if index.is_file():
+        names = json.loads(index.read_text(encoding="utf-8")).get("weight_map", {}).values()
+        files = { (root / name).resolve() for name in names }
+    else:
+        files = {path.resolve() for path in root.glob("*.safetensors")}
+    return tuple(sorted(files))
+
+
 def build_command(spec, port):
     # Embedded Python does not put cwd on sys.path. Keep this an internal worker.
     code = (f"import sys; sys.path.insert(0, {str(ROOT)!r}); "

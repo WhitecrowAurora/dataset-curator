@@ -23,6 +23,7 @@ import { ConnectionNetwork, type ProxyMode } from '../components/center/Connecti
 import { DownloadNetwork } from '../components/center/DownloadNetwork'
 import { OfflineTasks } from '../components/center/OfflineTasks'
 import { DispatchPlans } from '../components/center/DispatchPlans'
+import { TaskSetup } from '../components/center/TaskSetup'
 import { HistoryArtifacts } from '../components/center/HistoryArtifacts'
 import { RepositoryLeaderboard } from '../components/center/RepositoryLeaderboard'
 import { ChoiceGrid, ErrorBox, ToggleRow } from '../components/ui/controls'
@@ -83,6 +84,7 @@ export function Center({ onLinked }: { onLinked?: () => void }) {
   const [serviceLog, setServiceLog] = useState<{ path: string; tail: string[] } | null>(null)
   const [logLocation, setLogLocation] = useState('')
   const [section, setSection] = useState('leases')
+  const [setupOpen, setSetupOpen] = useState(false)
   // 身份三项是**草稿**：存下来的值只在第一次拉到时灌进来。否则用户改了一半
   // 又被轮询覆盖回去，会以为输入框坏了。
   const [server, setServer] = useState('')
@@ -241,6 +243,8 @@ export function Center({ onLinked }: { onLinked?: () => void }) {
           )}</>
         }
         actions={
+          <><TaskSetup open={setupOpen} onOpen={() => setSetupOpen(true)} onClose={() => setSetupOpen(false)}
+            running={running || releasing} onApplied={changes => { setExecution(v => ({ ...v, ...changes })); void pull() }} />
           <button
             type="button"
             className="lx-btn-ghost-icon"
@@ -248,7 +252,7 @@ export function Center({ onLinked }: { onLinked?: () => void }) {
             onClick={() => void pull()}
           >
             <RefreshCw size={15} />
-          </button>
+          </button></>
         }
       />
 
@@ -537,7 +541,9 @@ export function Center({ onLinked }: { onLinked?: () => void }) {
         </>) },
         { id: 'models', title: '模型与执行', content: (<>
           <SectionPanel title="模型与执行">
+            {!!state?.task_setup_fields?.length && <button className="lx-btn-ghost" onClick={() => setSetupOpen(true)}>管理任务配置锁定项</button>}
             <ExecutionSettings modelsOnly value={execution} onChange={setExecution} mode={mode} disabled={running}
+              setupFields={state?.task_setup_fields}
               token={hfToken} onToken={setHfToken} remember={rememberHf} onRemember={setRememberHf}
               tokenSet={state?.credentials?.hf_token_set ?? false}
               onClear={() => void act('clear-token', () => api.centerConfigure({ hf_token: '', remember_hf: false }))} />

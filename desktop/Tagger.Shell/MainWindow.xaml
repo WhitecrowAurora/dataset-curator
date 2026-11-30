@@ -13,8 +13,7 @@
         TextOptions.TextFormattingMode="Display">
 
     <Grid>
-        <!-- 网页本体。启动期间藏着，等 NavigationCompleted 成功才显示：
-             否则 WebView2 会先糊一块白底再跳变，看着像闪屏。 -->
+        <!-- 网页内容就绪前保持隐藏，避免加载时闪白。 -->
         <Grid x:Name="WebHost" />
 
         <!-- 启动遮罩：加载 -> 出错 两个面板二选一。整个盖在网页上方。 -->

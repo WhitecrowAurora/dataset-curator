@@ -89,6 +89,19 @@ class CaptionEngine:
         self.eos = {eos} if isinstance(eos, int) else set(eos)
         self.last_timings = {}
 
+    def batch_capacity(self, requested: int) -> int:
+        if self.device.type != "cuda" or requested == 1:
+            return requested
+        free, total = torch.cuda.mem_get_info(self.device)
+        config = self.decoder.config
+        element_size = torch.finfo(self.dtype).bits // 8
+        context_bytes = self.context_capacity * element_size
+        kv = 2 * config.num_hidden_layers * config.num_key_value_heads * config.head_dim * context_bytes
+        # Keep room for prefill intermediates, CUDA graphs, and display allocations.
+        workspace = max(kv, 4 * config.intermediate_size * context_bytes)
+        reserve = max(1 << 30, total // 10)
+        return max(1, min(requested, (free - reserve) // (kv + workspace)))
+
     def prepare(self, requests: list[CaptionRequest]):
         if any(request.prepared is not None for request in requests):
             from .input_batch import collate

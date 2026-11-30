@@ -145,7 +145,7 @@ def execute(center, policy, current, command, session, auto=False):
             report = rewrite(paths(output, lease['package'], isolated=True), expected, table,
                              options, force=True, cancel=history.cancel)
             if report['review_count']:
-                raise ReviewRequired(report)
+                raise ReviewRequired(report, force=True)
         from ...center_delivery import deliver, incomplete_detail, partially_labeled
         if not registration:
             report = deliver(identity, lease, output, source=source, artist_policy=policy, track=False)
@@ -187,11 +187,11 @@ def execute(center, policy, current, command, session, auto=False):
             session.record(command, 'applied')
     except Exception as exc:
         message = center.credentials.redact(str(exc))
-        if not incomplete and (auto or getattr(exc, 'report', None)):
-            from ...blob_client import BlobClientError
-            from ...fox_worker import NetError, ApiError
+        if not incomplete:
             retained = {**current['report'], **(getattr(exc, 'report', None) or {})}
             if auto:
+                from ...blob_client import BlobClientError
+                from ...fox_worker import NetError, ApiError
                 attempts = retained.get('auto_attempts', 0) + 1
                 transient = (isinstance(exc, (ConnectionError, TimeoutError, NetError))
                              or isinstance(exc, BlobClientError) and not exc.permanent

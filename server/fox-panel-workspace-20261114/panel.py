@@ -41,7 +41,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "3.0.0"
+VERSION = "3.4.3"
 DEFAULT_PORT = 31832
 DEFAULT_UPSTREAM = "http://127.0.0.1:31831"
 CONFIG = Path(os.environ.get("FOXLABEL_PANEL_CONFIG")

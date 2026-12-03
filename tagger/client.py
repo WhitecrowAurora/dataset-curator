@@ -161,20 +161,6 @@ _ZH_CHAR_SCALE = 0.23
 # 回复里 tag 段占的 token（按 20~40 个 danbooru tag 实测 50~80，取上限）。
 # 中文长度引导的字符上限要留给 caption 的部分 = nl_max_tokens - 这个数。
 _ZH_TAG_RESERVE_TOKENS = 80
-_DETAIL_RULES_EN = (
-    "\n\n<DETAIL RETRY> The previous description was shorter than the requested range. "
-    "Re-examine the image and add distinct, useful details that are plainly visible, "
-    "such as pose, clothing features, object placement, background, composition, and lighting. "
-    "Aim for about 200 tokens and at least 100 when the image supports it. "
-    "Do not repeat the same fact in different words or infer identity, age, material, "
-    "story, motive, or anything outside the frame. If no further details are clear, stay concise."
-)
-_DETAIL_RULES_ZH = (
-    "\n\n<细化重试> 上一版描述短于目标。请重新查看图像，只补充能从画面明确确认且有用的不同细节，"
-    "例如姿势、服装可见特征、物件位置、背景、构图和光线。目标约 200 token，图像信息足够时至少 100 token。"
-    "不要换词重复同一事实，也不要推断身份、年龄、材质、故事、动机或画框外内容；"
-    "如果没有更多清楚可见的细节，就保持简洁。"
-)
 _SHARD_DETAIL_RULES_EN = (
     "\n\n<SHARD DETAIL RETRY> This image was selected because its first caption was under 120 training tokens. "
     "Inspect the image again and add only additional, distinct facts directly supported by visible evidence. "
@@ -485,6 +471,30 @@ def _caption_refinement_base(payload: dict) -> str:
     return caption.strip()
 
 
+_CAPTION_SENTENCE_END = re.compile(
+    r"[.!?]+[\"'”’）)]*(?=\s|$)|[。！？]+[\"'”’）)]*"
+)
+
+
+def _caption_sentences(text: str) -> list[str]:
+    sentences = []
+    start = 0
+    for match in _CAPTION_SENTENCE_END.finditer(text):
+        sentence = text[start:match.end()].strip()
+        if sentence:
+            sentences.append(sentence)
+        start = match.end()
+    tail = text[start:].strip()
+    if tail:
+        sentences.append(tail)
+    return sentences
+
+
+def _caption_sentence_key(sentence: str) -> str:
+    normalized = re.sub(r"\s+", " ", sentence).strip().casefold()
+    return normalized.rstrip(" .,!?:;。！？；：\"'“”‘’")
+
+
 def _append_caption(existing: str, addition: str) -> str:
     existing = existing.strip()
     addition = addition.strip()
@@ -494,6 +504,19 @@ def _append_caption(existing: str, addition: str) -> str:
         addition = addition.replace(existing, " ", 1).strip()
     if not addition:
         return existing
+
+    seen = {_caption_sentence_key(sentence)
+            for sentence in _caption_sentences(existing)}
+    added = []
+    for sentence in _caption_sentences(addition):
+        key = _caption_sentence_key(sentence)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        added.append(sentence)
+    if not added:
+        return existing
+    addition = " ".join(added)
     return f"{existing}\n{addition}" if existing else addition
 
 
@@ -772,6 +795,8 @@ class Outcome:
     model_output_failure: bool = False
     # 这条是结果缓存命中得来的：没花 GPU。产物照写，provenance 里会标 cache_hit。
     cached: bool = False
+    # 本次推理已用追加模式补过 caption，分片收尾不应再次处理同一张。
+    caption_append_attempted: bool = False
     # 第几个推理槽（多卡时 = 第几张卡）。-1 = 单服务模式。
     # 只用于统计"每张卡各打了多少"，不进产物：换卡不该改变产出内容，
     # 进了 fingerprint 反而会让同一批数据被判定成两代。
@@ -2252,6 +2277,8 @@ class TaggerClient:
                          and artist_names and self._artist_names(task)[1] == "table")
         # 截断重打用的备用指令（没配 dense_retry_rules 时为 None）。
         dense_prompt = self._dense_prompt_for_task(task)
+        caption_append_attempted = bool(refinement)
+        prompt_swapped = 0
         if refinement and dense_prompt:
             zh = self._wants_zh(task)
             if not (self._prompt_zh_is_custom if zh else self._prompt_is_custom):
@@ -2259,7 +2286,6 @@ class TaggerClient:
             dense_prompt += _shard_append_rules(
                 str(refinement["caption"]), int(refinement["tokens"]),
                 zh=zh)
-        prompt_swapped = 0
         detail_swapped = int(task.image_id in self.detail_retry_ids)
         # 拒答重打用的强制输出指令，**懒生成**：绝大多数图根本不会拒答，
         # 每张都拼一遍等于给 30 万张图各串一次多余的字符串。
@@ -2524,9 +2550,16 @@ class TaggerClient:
                 caption_tokens = caption_training_tokens(nl_payload)
                 if (self._local_inference and want_nl and caption_tokens is not None
                         and caption_tokens < _CAPTION_MIN_TOKENS and not detail_swapped):
-                    task_prompt += (_DETAIL_RULES_ZH if self._wants_zh(task)
-                                    else _DETAIL_RULES_EN)
+                    zh = self._wants_zh(task)
+                    append_prompt = task_prompt
+                    if not (self._prompt_zh_is_custom if zh else self._prompt_is_custom):
+                        append_prompt = _without_caption_length_targets(append_prompt, zh=zh)
+                    refinement = {"caption": caption, "tokens": caption_tokens}
+                    task_prompt = append_prompt + _shard_append_rules(
+                        caption, caption_tokens, zh=zh)
                     detail_swapped = 1
+                    prompt_swapped = 1
+                    caption_append_attempted = True
                     continue
                 if on_part is not None:
                     if want_nl:
@@ -2577,6 +2610,7 @@ class TaggerClient:
                     wall_ms=int((time.perf_counter() - started) * 1000),
                     attempts=attempts, tokens=tokens_total,
                     prompt_tokens=prompt_total, rate_limited=rate_limited,
+                    caption_append_attempted=caption_append_attempted,
                 )
             reasons = verdict.reasons or [f"质检未通过（{verdict.score:.2f}）"]
             if verdict.level == "drop" or attempts > self.max_attempts:
@@ -3342,7 +3376,9 @@ def run_batch(
             token_count = caption_training_tokens(outcome.nl)
             if token_count is not None:
                 _update_caption_totals(stats, token_count)
-                if caption_observations is not None and token_count < _SHARD_CAPTION_MIN_TOKENS:
+                if (caption_observations is not None
+                        and token_count < _SHARD_CAPTION_MIN_TOKENS
+                        and not outcome.caption_append_attempted):
                     observed_task = task
                     if outcome.tag is not None:
                         from dataclasses import replace
@@ -4662,8 +4698,8 @@ def run_client(args, ops: OpsConfig, table: dict,
         index = completed_part(
             out_dir, "nl", paths=paths,
             resolutions=snapshot_state(out_dir).get("resolutions", []))
-        task_by_id = ({task.image_id: task for task in tasks}
-                      if isinstance(tasks, (list, tuple)) else {})
+        task_by_id = {task.image_id: task for task in tasks
+                      if task.image_id in selected_ids}
         try:
             if not index:
                 return
@@ -4703,14 +4739,15 @@ def run_client(args, ops: OpsConfig, table: dict,
             return
         average = stats.shard_nl_training_tokens / max(1, stats.shard_nl_training_samples)
         short = observations
-        ratio = len(short) / sample_count
+        short_count = stats.shard_nl_below_120
+        ratio = short_count / sample_count
         if artifact_format not in ("json", "jsonl"):
             if ratio > _SHARD_SHORT_CAPTION_RATIO:
                 _log(f"[client] {label} NL 平均 {average:.1f} token，低于 "
-                     f"{_SHARD_CAPTION_MIN_TOKENS} 的描述 {len(short)}/{sample_count}；"
+                     f"{_SHARD_CAPTION_MIN_TOKENS} 的描述 {short_count}/{sample_count}；"
                      f"{artifact_format} 产物暂不支持安全行替换，保留原描述")
             return
-        if ratio <= _SHARD_SHORT_CAPTION_RATIO:
+        if ratio <= _SHARD_SHORT_CAPTION_RATIO or not short:
             return
         if sink is not None:
             try:
@@ -4719,8 +4756,8 @@ def run_client(args, ops: OpsConfig, table: dict,
                 _log(f"[client] {label} 产物尚未安全落盘，跳过细化并保留当前结果：{exc}")
                 return
         _log(f"[client] {label} NL 平均 {average:.1f} token，低于 "
-             f"{_SHARD_CAPTION_MIN_TOKENS} 的描述 {len(short)}/{sample_count} "
-             f"（{ratio:.1%}），开始逐张细化")
+             f"{_SHARD_CAPTION_MIN_TOKENS} 的描述 {short_count}/{sample_count} "
+             f"（{ratio:.1%}），其中 {len(short)} 张尚未尝试追加，开始逐张细化")
         stats.refining = True
         stats.refine_done = 0
         stats.refine_total = len(short)

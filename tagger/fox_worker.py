@@ -80,7 +80,7 @@ from .center_runtime.identity import pending_path, read_for_login, saved_path, w
 from .center_runtime.download_segments import plan_path
 from .center_runtime.model_lifecycle import EXIT_RELOAD, recycle
 
-VERSION = "3.4.2"
+VERSION = "3.4.3"
 
 
 @lru_cache(maxsize=1)

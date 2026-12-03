@@ -23,7 +23,7 @@ export function BenchmarkResults({ state }: { state: BenchmarkState | null }) {
       </section>
     })}</div>}
     {rows.length > 0 && <details className="bn-details"><summary>测试明细<span>{rows.length} 条记录</span></summary>
-      <div className="bn-table-wrap"><table className="bn-table"><thead><tr><th>配置</th><th>请求 / 实际</th><th>速度 · 张/分钟</th><th>采样峰值显存</th><th>测速 / 预热 / 准备</th><th>成功 / 失败</th><th>状态与说明</th></tr></thead><tbody>
+      <div className="bn-table-wrap"><table className="bn-table"><thead><tr><th>配置</th><th>请求 / 实际</th><th>速度 · 张/分钟</th><th>采样峰值显存</th><th>窗口 / 预热 / 准备</th><th>成功 / 失败</th><th>状态与说明</th></tr></thead><tbody>
         {rows.map(row => { const i = Math.max(0, series.findIndex(s => s.id === (row.series_id ?? 'config-0'))); return <tr key={`${row.series_id}-${row.requested}`}>
           <td><span style={{ color: SERIES_COLORS[i] }}>{String.fromCharCode(65 + i)}</span></td><td>{row.requested} / {row.actual ?? '—'}</td><td>{row.rate_per_s === undefined ? '—' : (row.rate_per_s * 60).toFixed(1)}</td>
           <td>{row.peak_vram_mb === undefined ? '—' : `${(row.peak_vram_mb / 1024).toFixed(2)} GB`}</td><td>{seconds(row.elapsed_s)} / {seconds(row.warmup_s)} / {seconds(row.prepare_s)}</td><td>{row.successful} / {row.failed}</td>

@@ -44,6 +44,24 @@ export function RepositoryLeaderboard({ active, userId }: { active: boolean; use
     }
   }, [active, userId, refresh])
 
+  useEffect(() => {
+    if (!active || !userId) return
+    let lastRefreshAt = 0
+    const refreshWhenVisible = () => {
+      if (document.visibilityState !== 'visible') return
+      const now = Date.now()
+      if (now - lastRefreshAt < 1000) return
+      lastRefreshAt = now
+      setRefresh((value) => value + 1)
+    }
+    window.addEventListener('focus', refreshWhenVisible)
+    document.addEventListener('visibilitychange', refreshWhenVisible)
+    return () => {
+      window.removeEventListener('focus', refreshWhenVisible)
+      document.removeEventListener('visibilitychange', refreshWhenVisible)
+    }
+  }, [active, userId])
+
   const selected = data?.repositories.find((item) => item.repo === repo) ?? data?.repositories[0]
   const tagStats = data?.tag_language_stats
   const tagLanguageText = !tagStats ? '当前调度中心版本未提供' : tagStats.status === 'disabled' ? '暂无（未启用 TAG）'

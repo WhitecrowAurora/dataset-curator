@@ -429,6 +429,7 @@ def _lease_view(c: sqlite3.Connection, lease: dict, p: dict | None = None) -> di
         "missing_parts": [k for k in (missing_parts(pkg) if pkg else PARTS) if k in part_leases.parts(lease)],
         "assigned_parts": part_leases.parts(lease),
         "annotation": json.loads(lease.get("annotation_json") or "{}"),
+        **({"task_models": json.loads(lease["task_models"])} if lease.get("task_models") else {}),
         **({'nl_language_plan': language_plan} if language_plan else {}),
         **({'nl_zh_runtime': ZH_RUNTIME} if zh_runtime else {}),
         "resume_supported": True,
@@ -1246,7 +1247,11 @@ def _open_lease(c: sqlite3.Connection, device_id: str, pkg: dict, kind: str,
         from nl_language.allocation import compatible
         from nl_language.user_modes import effective
         language_cfg = effective(c, pkg['repo'], target_device['user_id'])
-        if not compatible(c, target_device, current(c, device_id), pkg, language_cfg):
+        session = current(c, device_id)
+        if session and pkg.get("task_models"):
+            session = {**dict(session), "config": json.dumps({**json.loads(session["config"]), **pkg["task_models"]})}
+        if not compatible(c, target_device, session, pkg, language_cfg,
+                          preferred_precision=(pkg.get("task_models") or {}).get("nl_precision")):
             raise LeaseError('该仓库的 NL 策略要求源分片校验信息及可执行指定中英文模型的客户端；请更新客户端并选择跟随中心下发或相同模型')
     from delivery.conflicts import blocked
     unavailable = part_leases.held(c).get((pkg['repo'], pkg['id']), set()) | blocked(c).get((pkg['repo'], pkg['id']), set())
@@ -1259,10 +1264,11 @@ def _open_lease(c: sqlite3.Connection, device_id: str, pkg: dict, kind: str,
                           else params()["lease_max_h"] * 3600)
     try:
         c.execute("INSERT INTO leases(lease_id,repo,pkg,user_id,device_id,kind,attempt,status,"
-                  "issued_at,expires_at,last_beat_at,last_progress_at,parts_json,annotation_json)"
-                  " VALUES(?,?,?,?,?,?,?,'open',?,?,?,?,?,?)",
+                  "issued_at,expires_at,last_beat_at,last_progress_at,parts_json,annotation_json,task_models)"
+                  " VALUES(?,?,?,?,?,?,?,'open',?,?,?,?,?,?,?)",
                   (lease_id, pkg["repo"], pkg["id"], _device_user(c, device_id), device_id,
-                   kind, attempt, now, fuse_horizon, now, now, json.dumps(parts), json.dumps(annotation)))
+                   kind, attempt, now, fuse_horizon, now, now, json.dumps(parts), json.dumps(annotation),
+                   json.dumps(pkg["task_models"]) if kind in lease_lifetime.ONLINE_KINDS and pkg.get("task_models") else None))
     except sqlite3.IntegrityError:
         # AFTER INSERT 的分项唯一冲突不能遗留没有占用的父租约。
         c.execute('DELETE FROM leases WHERE lease_id=?', (lease_id,))
@@ -1582,6 +1588,11 @@ def _finish_impl(c: sqlite3.Connection, p: dict, body: dict, ok: bool, on_open=N
                       ' WHERE a.repo=? AND a.pkg=?', (lease['repo'], lease['pkg'])).fetchone()
     report = json.loads(proof['report_json']) if proof else None
     verified = set(report['complete_parts']) if report else None
+    nl_quality_retry = bool(
+        not ok and lease['kind'] == 'active' and body.get('continue_partial') is True
+        and body.get('fail_kind') == 'incomplete' and report
+        and 'nl' in report.get('retry_parts', [])
+        and (report.get('nl_token_stats') or {}).get('status') == 'requeued')
     from source_catalog.store import config as source_config
     if ok and source_config(c, lease['repo'])['enabled'] and not proof:
         raise LeaseError('此仓库需要上传逐图产物后才能登记完成')
@@ -1594,6 +1605,8 @@ def _finish_impl(c: sqlite3.Connection, p: dict, body: dict, ok: bool, on_open=N
         raise LeaseError("预锁尚未开工，不能直接完成；请先完成当前 active 租约")
 
     execution_results.record(c, lease_id, body, ok)
+    if nl_quality_retry:
+        execution_results.mark_nl_quality_retry(c, lease_id)
     if (not ok and lease['kind'] == 'active' and body.get('continue_partial') is True
             and body.get('fail_kind') == 'incomplete' and report
             and not report.get('conflicts') and not report.get('conflict_count')):

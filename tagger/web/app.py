@@ -55,6 +55,7 @@ from .packaging import DATAJOBS
 from .hf_downloads import DOWNLOADS
 from .vllm_service import VLLM
 from .center import CENTER, CenterError
+from .center_runtime.native_cache import router as CENTER_NATIVE_CACHE_ROUTER
 from .multi_gpu import MULTI
 from .selfcheck import SELFCHECK
 from .deps import DEPS, torch_hint
@@ -545,6 +546,7 @@ class CenterRunRequest(CenterExecutionPatch):
     guard: bool | None = None
     guard_policy: dict[str, float] | None = None
     ignore_artist_conflicts: bool | None = None
+    ignore_artist_conflicts_and_continue: bool | None = None
     artist_conflict_policy: Literal["force", "pause", "ignore"] | None = None
 
 
@@ -1390,6 +1392,7 @@ def create_app(*, ui_dist: Path | None = None) -> FastAPI:
     # FTP 是"给你个账号就能用"，这条要求对端跑着本服务，能力更强（见 blobs.py）。
     app.include_router(BLOB_ROUTER)
     app.include_router(SETUP_ROUTER)
+    app.include_router(CENTER_NATIVE_CACHE_ROUTER)
     from .benchmark.routes import router as benchmark_router
     app.include_router(benchmark_router(CENTER))
     from .resource_settings import router as resource_settings_router
@@ -3296,6 +3299,11 @@ def create_app(*, ui_dist: Path | None = None) -> FastAPI:
     # 由前端自己解析路径。
     from starlette.exceptions import HTTPException as StarletteHTTPException
 
+    index = dist / "index.html"
+
+    def ui_entry():
+        return FileResponse(index, headers={"Cache-Control": "no-store"})
+
     @app.exception_handler(StarletteHTTPException)
     async def _spa_fallback(request, exc):       # noqa: ANN001 - Starlette 签名
         path = request.url.path
@@ -3304,9 +3312,8 @@ def create_app(*, ui_dist: Path | None = None) -> FastAPI:
             # "这个路径存在但方法不对"，只会以为它不存在。
             return JSONResponse({"detail": exc.detail}, status_code=exc.status_code,
                                 headers=getattr(exc, "headers", None))
-        index = dist / "index.html"
         if index.is_file():
-            return FileResponse(index)
+            return ui_entry()
         return JSONResponse({"detail": "界面还没构建：先跑 npm run build"},
                             status_code=404)
 
@@ -3335,7 +3342,9 @@ def create_app(*, ui_dist: Path | None = None) -> FastAPI:
         return JSONResponse({"detail": "；".join(problems) or "请求格式不对"},
                             status_code=422)
 
-    if (dist / "index.html").is_file():
+    if index.is_file():
+        for entry_path in ("/", "/index.html"):
+            app.add_api_route(entry_path, ui_entry, methods=["GET", "HEAD"], include_in_schema=False)
         app.mount("/", StaticFiles(directory=str(dist), html=True), name="ui")
     else:
         @app.get("/", response_class=HTMLResponse)

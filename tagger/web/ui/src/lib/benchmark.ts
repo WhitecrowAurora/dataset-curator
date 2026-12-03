@@ -12,7 +12,7 @@ export type BenchmarkOptions = {
 }
 export type BenchmarkRow = {
   series_id?: string; requested: number; actual?: number; status: string; successful: number; failed: number
-  rate_per_s?: number; peak_vram_mb?: number; elapsed_s?: number; prepare_s?: number; warmup_s?: number
+  rate_per_s?: number; peak_vram_mb?: number; elapsed_s?: number; window_s?: number; prepare_s?: number; warmup_s?: number
   warning?: string; error?: string; log_path?: string
 }
 export type BenchmarkState = {

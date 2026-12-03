@@ -5,6 +5,8 @@ import os
 import threading
 import time
 
+PREVIOUS_LINES = 120
+
 
 def new_path(directory, prefix):
     directory = Path(directory).resolve()
@@ -29,7 +31,12 @@ class RunLog:
     def __init__(self, directory, prefix):
         self.directory = Path(directory).resolve()
         previous = sorted(self.directory.glob(f'{prefix}-*.log'), key=lambda p: p.stat().st_mtime_ns)
-        self.previous = tail(previous[-1]) if previous else []
+        self.previous = []
+        for path in reversed(previous):
+            remaining = PREVIOUS_LINES - len(self.previous)
+            if remaining <= 0:
+                break
+            self.previous = tail(path, lines=remaining) + self.previous
         self.path = new_path(self.directory, prefix)
         self.lock = threading.Lock()
 

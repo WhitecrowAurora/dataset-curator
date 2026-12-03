@@ -70,4 +70,7 @@ class ConnectionHealth:
             self.announced = status
             if status in ('error', 'unsupported'):
                 return state['label'] + '：' + self.error
+            detail = ' '.join(self.error.split())
+            if detail:
+                return f"{state['label']}（{detail[:240]}），正在自动重试；指令结果已保留"
             return state['label'] + '，正在自动重试；指令结果已保留'

@@ -25,14 +25,14 @@ export function ExecutionStatus({ state, busy = false, onResume, onForceContinue
       : '管理员已暂停自动派单：当前分片可继续，下一片等待管理员启动。'}</p>}
     <div className="flex flex-wrap gap-3 text-xs text-lx-secondary">
       <StatusChip tone={stale ? 'warning' : state.running ? 'accent' : 'neutral'}>
-        {runtime.pending_action ? '完成当前分片后调整／探测' : retrying ? `执行已中断，${retryIn} 秒后自动恢复` : stale ? '超过 2 分钟没有新进度，请查看日志' : runtime.message || '等待任务'}
+        {runtime.stopping ? '正在停止并保存当前分片，请稍后继续' : runtime.pending_action ? '完成当前分片后调整／探测' : retrying ? `执行已中断，${retryIn} 秒后自动恢复` : stale ? '超过 2 分钟没有新进度，请查看日志' : runtime.message || '等待任务'}
       </StatusChip>
       {(state.board.upgrade_message || runtime.managed?.waiting_reason) &&
         <span>{state.board.upgrade_message || runtime.managed?.waiting_reason}</span>}
       {runtime.active && runtime.managed?.automation?.desired === 'paused' && !state.running && onResume &&
-        <button type="button" className="lx-btn-primary" disabled={busy || runtime.preparing} onClick={onResume}>恢复自动接单</button>}
+        <button type="button" className="lx-btn-primary" disabled={busy || runtime.preparing || runtime.stopping || Boolean(runtime.pending_action) || Boolean(state.history?.running)} onClick={onResume}>恢复自动接单</button>}
       {state.identity.device_id && onForceContinue && !state.running && !runtime.preparing && !state.history?.running &&
-        <button type="button" className="lx-btn-ghost" disabled={busy || state.release?.running || Boolean(runtime.pending_action)}
+        <button type="button" className="lx-btn-ghost" disabled={busy || state.release?.running || runtime.stopping || Boolean(runtime.pending_action)}
           onClick={onForceContinue}>强制继续</button>}
     </div>
     {delivery && <div className="mt-3 space-y-1 text-xs text-lx-muted">
@@ -49,6 +49,8 @@ export function ExecutionStatus({ state, busy = false, onResume, onForceContinue
           {delivery.error.replace(/^(?:GET|POST|PUT|DELETE)\s+\/[^\s]+\s*→\s*HTTP\s+\d+\s*/i, '')}
         </p>
       )}
+      {delivery.status === 'incomplete' && delivery.error.startsWith('本地完整性复核未通过：') &&
+        <p className="text-lx-secondary">这表示本片还有图片未完成。已有本机结果和租约已保留，恢复接单后可以继续处理缺项。</p>}
       {review && review.review_count > 0 && (delivery.status === 'rejected' || delivery.status === 'artist_review') && <>
         <p className="text-lx-warning">
           有 {review.review_count} 项画师冲突，可在上方「查看并处理」中直接补报。

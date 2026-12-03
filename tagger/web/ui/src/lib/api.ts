@@ -1687,6 +1687,12 @@ export type CenterLease = {
   progress?: Record<string, unknown>
 }
 
+export type LeaseDownload = {
+  status: 'downloading' | 'ready' | 'interrupted' | 'failed'
+  done_bytes: number | null
+  total_bytes: number | null
+}
+
 /** 全池还剩多少（不涉及任何包名，谁都能看）。 */
 export type PoolParts = {
   total: number
@@ -1746,6 +1752,7 @@ export type CenterExecution = {
   max_model_len: number
   hosting_mode: 'active' | 'passive'
   allow_remote_tag_batch: boolean
+  follow_task_models: boolean
   allow_remote_concurrency: boolean
   inference_source: 'local' | 'existing'
   tag_backend: string
@@ -1754,6 +1761,8 @@ export type CenterExecution = {
   tag_batch: number
   nl_engine: 'llamacpp' | 'vllm' | 'native'
   nl_model: string
+  input_cache_enabled: boolean
+  prefix_cache_enabled: boolean
   nl_zh_model: '' | 'qwen3vl-8b' | 'qwen3vl-8b-abliterated'
   nl_en_model: '' | 'torii-gate-0.5' | 'qwen3vl-8b' | 'qwen3vl-8b-abliterated'
   nl_zh_concurrency: number
@@ -1780,6 +1789,7 @@ export type CenterOptions = {
 export type CenterConfig = CenterExecution & {
   artist_conflict_policy?: 'force' | 'pause' | 'ignore'
   ignore_artist_conflicts?: boolean
+  ignore_artist_conflicts_and_continue?: boolean
   auto_start_on_connect: boolean
   auto_upload: boolean
   server: string
@@ -1846,6 +1856,9 @@ type ArtistConflictReport = {
 }
 
 export type CenterState = {
+  transport?: { label: string; url: string; direct: boolean; notice: string;
+    switched_at: number | null; refreshed_at: number | null; route_count: number } | null
+  lease_downloads?: Record<string, LeaseDownload>
   task_setup_fields?: string[]
   client_version?: string
   totals?: { successful: number; skipped: number; failed: number }
@@ -1865,6 +1878,7 @@ export type CenterState = {
     message: string
     error: string
     preparing: boolean
+    stopping: boolean
     hosting_mode: string
     resolved: Partial<CenterConfig>
     managed: null | { status: string; error: string; session_id: string; last_seq: number;
@@ -1915,7 +1929,8 @@ export type CenterHistory = {
  * 未托管时观察只读请求；online 仅保留给旧调用方，不代表任务是否在执行。
  */
 export type CenterBrief = {
-  artist_review?: { lease_id: string; package: string; available: boolean; message: string; review: ArtistConflictReport } | null
+  artist_review?: { lease_id: string; package: string; available: boolean; message: string;
+    automatic_ignored?: boolean; review: ArtistConflictReport } | null
   connection?: CenterConnection | null
   /** 配过身份（登录过）。不代表现在连得上。 */
   linked: boolean
@@ -2829,6 +2844,10 @@ export const api = {
   centerOfflineConfigure: (config: CenterExecution & { hf_token?: string; remember_hf?: boolean }) => json<CenterOfflineState>('/api/center/offline/config', { method: 'PUT', body: JSON.stringify(config) }),
   centerConfigure: (payload: Partial<CenterConfig> & { hf_token?: string; remember_hf?: boolean }) =>
     json<CenterState>('/api/center', { method: 'PUT', body: JSON.stringify(payload) }),
+  centerNativeCache: (input_cache_enabled: boolean, prefix_cache_enabled: boolean) =>
+    json<{ state: CenterState; live: boolean }>('/api/center/native-cache', {
+      method: 'PUT', body: JSON.stringify({ input_cache_enabled, prefix_cache_enabled }),
+    }),
   /** 顶栏的灯：只读后端本地身份，不打远端 */
   centerBrief: () => json<CenterBrief>('/api/center/status'),
   /**

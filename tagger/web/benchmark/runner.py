@@ -3,6 +3,10 @@ import time
 
 from ..center_runtime.inference import Cancelled
 from ..center_runtime.probe import _execute
+from . import samples
+
+WINDOW_SECONDS = 60
+WINDOW_TASKS = 65536
 
 
 def execution_config(center, request, root, selected):
@@ -36,6 +40,8 @@ def run(center, inference, request, root, sample, count, cancel, update):
 
     series = [dict(id=f'config-{i}', **selected.model_dump()) for i, selected in enumerate(request.configurations)]
     bases = [execution_config(center, request, root, selected) for selected in request.configurations]
+    window_sample = root / 'window-sample.zip'
+    samples.repeat(sample, window_sample, WINDOW_TASKS)
     update(series=series)
     gpus = visible_gpus()
     index = int(request.device[5:]) if request.device.startswith('cuda:') else 0
@@ -75,26 +81,31 @@ def run(center, inference, request, root, sample, count, cancel, update):
             if not complete(warm, count):
                 raise ValueError(failure(warm_dir, '预热', warm))
             row['status'] = 'measuring'
-            update(rows=rows, phase='measuring', message=f'{label} · 测量并发 {level}（实际 {row["actual"]}）', progress={})
-            last = 0.0
+            update(rows=rows, phase='measuring', message=f'{label} · 连续测量 {WINDOW_SECONDS} 秒（实际 {row["actual"]}）', progress={})
+            last = -1.0
             def observe(progress):
                 nonlocal last
-                now = time.monotonic()
-                if now - last >= 1:
-                    last = now
-                    metrics = read_metrics().get(physical, {}) if physical is not None else {}
-                    if metrics:
-                        row['peak_vram_mb'] = max(row.get('peak_vram_mb', 0), metrics['mem_used_mb'])
-                    update(progress=progress, rows=rows)
+                elapsed = progress.get('window_elapsed_s')
+                if elapsed is None or (last >= 0 and elapsed - last < 1):
+                    return
+                last = elapsed
+                metrics = read_metrics().get(physical, {}) if physical is not None else {}
+                if metrics:
+                    row['peak_vram_mb'] = max(row.get('peak_vram_mb', 0), metrics['mem_used_mb'])
+                update(progress={'done': min(int(elapsed), WINDOW_SECONDS), 'total': WINDOW_SECONDS}, rows=rows)
             started = time.monotonic()
-            result = _execute(cfg, sample, output, center, cancel, observe)
+            result = _execute(cfg, window_sample, output, center, cancel, observe, duration_s=WINDOW_SECONDS)
             wall = time.monotonic() - started
-            elapsed = result.get('elapsed_s') or wall
             row.update(successful=result.get('successful', 0), failed=result.get('failed', 0),
-                       elapsed_s=round(elapsed, 2), process_s=round(wall, 2), log_path=str(output / 'execution.log'))
-            if not complete(result, count):
+                       elapsed_s=result.get('elapsed_s', round(wall, 2)), process_s=round(wall, 2),
+                       window_s=WINDOW_SECONDS, log_path=str(output / 'execution.log'))
+            if not result.get('window_complete'):
+                if result.get('rc') not in (0, None) or result.get('failed'):
+                    raise ValueError(failure(output, '测速', result))
+                raise ValueError(f'测速样本容量不足，客户端未覆盖完整 {WINDOW_SECONDS} 秒窗口，本档不计入建议')
+            if result.get('failed') or result.get('skipped') or not result.get('successful'):
                 raise ValueError(failure(output, '测速', result))
-            row.update(status='completed', rate_per_s=round(count / elapsed, 4))
+            row.update(status='completed', rate_per_s=round(row['successful'] / WINDOW_SECONDS, 4))
         except Cancelled:
             row['status'] = 'canceled'
             raise

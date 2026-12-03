@@ -10,7 +10,7 @@ import uuid
 import httpx
 
 from ...storage.atomic import write_bytes
-from ...center_runtime.network import httpx_options
+from ...center_runtime.transport_http import post as center_post
 from .config import REMOTE_FIELDS, REPORT_FIELDS, execution_config
 from .connection import ConnectionHealth
 
@@ -25,11 +25,24 @@ def _check_response(response, credentials):
         try:
             body = response.json()
         except ValueError:
-            raise exc
-        detail = (body.get('error') or body.get('detail')) if isinstance(body, dict) else None
-        if not isinstance(detail, str) or not detail.strip():
-            raise exc
-        message = credentials.redact(f'托管上报被中心拒绝（HTTP {response.status_code}）：{detail[:2000]}')
+            body = None
+        detail = None
+        report = None
+        if isinstance(body, dict):
+            for key in ('error', 'detail', 'message'):
+                if body.get(key) is not None:
+                    value = body[key]
+                    detail = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+                    break
+            report = body.get('report')
+        if detail is None and report is None:
+            detail = response.text
+        parts = [' '.join(str(detail).split())[:2500]] if detail else []
+        if isinstance(report, (dict, list)):
+            report_text = json.dumps(report, ensure_ascii=False, separators=(',', ':'))
+            parts.append('服务器报告：' + ' '.join(report_text.split())[:3000])
+        message = credentials.redact(
+            f'托管上报被中心拒绝（HTTP {response.status_code}）：' + ('；'.join(parts) or '未提供错误正文'))
         raise httpx.HTTPStatusError(message, request=exc.request, response=response) from exc
 
 
@@ -57,12 +70,15 @@ class ManagedSession:
         self.connection = ConnectionHealth()
         self.path = center.dir / ("history-managed-results.json" if history_only else "managed-results.json")
         self.restored = False
-        self.identity_key = hashlib.sha256(json.dumps(self.identity, sort_keys=True).encode()).hexdigest()
+        binding = {key: self.identity.get(key) for key in ("server", "user_id", "device_id", "secret")}
+        binding["server"] = str(binding["server"] or "").rstrip("/")
+        self.identity_key = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
+        legacy_key = hashlib.sha256(json.dumps(self.identity, sort_keys=True).encode()).hexdigest()
         from ...center_runtime.network import config as network_config
         self.identity.update(network_config(center.config()))
         try:
             saved = json.loads(self.path.read_text(encoding='utf-8'))
-            if (saved.get('identity_key') == self.identity_key and not saved.get('closed')
+            if (saved.get('identity_key') in (self.identity_key, legacy_key) and not saved.get('closed')
                     and isinstance(saved.get('session_id'), str) and saved['session_id']
                     and type(saved.get('last_seq')) is int and saved['last_seq'] >= 0
                     and isinstance(saved.get('results'), list)
@@ -151,9 +167,8 @@ class ManagedSession:
         body["parts_pref"] = self.center.config().get("parts_pref") or "both"
         body['capabilities']['remote_concurrency']={key:cfg.get('allow_remote_'+key,False) is True for key in REMOTE_FIELDS}
         url = str(identity["server"]).rstrip("/") + POLL_PATH
-        with httpx.Client(timeout=httpx.Timeout(20.0, connect=10.0), follow_redirects=False,
-                          **httpx_options(url, self.center.config())) as client:
-            response = client.post(url, json=body)
+        response = center_post(url, json=body, timeout=httpx.Timeout(20.0, connect=10.0),
+                               values=self.center.config())
         if self.closed and not released:
             return []
         if released:

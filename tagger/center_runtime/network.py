@@ -77,7 +77,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 @lru_cache(maxsize=16)
-def _opener(mode, proxy, redirects):
+def _opener(mode, proxy, redirects, connect_ip="", hostname=""):
     handlers = []
     if mode == "direct":
         handlers.append(urllib.request.ProxyHandler({}))
@@ -85,12 +85,21 @@ def _opener(mode, proxy, redirects):
         handlers.append(_ExplicitProxy({"http": proxy, "https": proxy}))
     if not redirects:
         handlers.append(_NoRedirect())
+    if connect_ip:
+        from .transport_http import PinnedHTTPSHandler
+        handlers.append(PinnedHTTPSHandler(connect_ip, hostname))
     client = urllib.request.build_opener(*handlers)
     client.addheaders = [("User-Agent", "lulynx-tagger/0.1")]
     return client
 
 
 def opener(url, values=None, *, redirects=False):
+    if not redirects:
+        from .transport_routes import pool
+        from .transport_http import RoutedOpener
+        routes = pool(url, values)
+        if routes:
+            return RoutedOpener(routes)
     return _opener(*_policy(url, values), redirects)
 
 

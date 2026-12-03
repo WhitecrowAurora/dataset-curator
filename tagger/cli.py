@@ -1115,8 +1115,10 @@ def cmd_dedup(args: argparse.Namespace) -> int:
 
 def _make_progress_writer(path: Path, mode="both"):
     """跨进程进度节流写入，并在结束时补齐最终计数。"""
+    import os
     from .center_runtime.progress import ProgressWriter
-    return ProgressWriter(path, mode)
+    interval_s = 0.05 if os.environ.get("FOXLABEL_BENCHMARK_TIMED") == "1" else 1.0
+    return ProgressWriter(path, mode, interval_s=interval_s)
 
 
 def cmd_client(args: argparse.Namespace) -> int:
@@ -1135,7 +1137,8 @@ def cmd_client(args: argparse.Namespace) -> int:
         resolved = json.loads(center_execution)
         allowed = {"url", "model_name", "mode", "tag_backend", "tag_device",
                    "tag_precision", "tag_batch", "tag_model_dir", "tag_model", "concurrency",
-                   "caption_format", "runtime_fingerprint", "timeout"}
+                   "caption_format", "runtime_fingerprint", "timeout", "native_probe",
+                   "guard_gpu_index", "guard_gpu_name"}
         for name, value in resolved.items():
             if name in allowed:
                 setattr(args, name, value)

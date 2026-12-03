@@ -67,6 +67,7 @@ DEFAULTS = {
     "guard_policy": {},
     "ignore_artist_conflicts": False,
     "artist_conflict_policy": "force",
+    "ignore_artist_conflicts_and_continue": True,
 }
 
 # 看门狗策略。FATAL_RC 是"重启也救不了"的退出码：2 配置/用法、3 认证、
@@ -177,6 +178,8 @@ class Center:
             saved = {}
         cfg = dict(DEFAULTS)
         cfg.update({k: v for k, v in saved.items() if k in DEFAULTS})
+        if not saved.get("_artist_conflict_continue_setting_v2"):
+            cfg["ignore_artist_conflicts_and_continue"] = True
         for language in ("zh", "en"):
             key = f"nl_{language}_concurrency"
             if key not in saved:
@@ -211,6 +214,8 @@ class Center:
             cfg["artist_conflict_policy"] = "ignore" if kw["ignore_artist_conflicts"] else "pause"
         if cfg["artist_conflict_policy"] not in ("force", "pause", "ignore"):
             raise ValueError("画师冲突处理方式无效")
+        if type(cfg["ignore_artist_conflicts_and_continue"]) is not bool:
+            raise ValueError("画师冲突自动继续必须是布尔值")
         cfg["ignore_artist_conflicts"] = cfg["artist_conflict_policy"] == "ignore"
         cfg.update(execution_config(cfg))
         cfg.update(hosting_mode='passive',wait=False,idle_timeout=0)
@@ -228,6 +233,7 @@ class Center:
             except ConfigError:
                 base = GuardPolicy()
             resolve_guard_policy(cfg["guard_policy"], base=base)
+        cfg["_artist_conflict_continue_setting_v2"] = True
         write_bytes(self.cfg_path, json.dumps(cfg, ensure_ascii=False, indent=2).encode("utf-8"))
         return cfg
 
@@ -243,15 +249,45 @@ class Center:
                 self.credentials.update(token, remember)
         return self.snapshot()
 
+    def configure_native_cache(self, *, input_cache_enabled: bool,
+                               prefix_cache_enabled: bool) -> dict:
+        from .center_runtime.native_cache import (
+            NativeCacheUnavailable, apply, supported,
+        )
+
+        settings = {
+            "input_cache_enabled": input_cache_enabled,
+            "prefix_cache_enabled": prefix_cache_enabled,
+        }
+        if any(type(value) is not bool for value in settings.values()):
+            raise CenterError("Native 缓存开关必须是布尔值")
+        live = False
+        with self.runtime.lock:
+            cfg = self.config()
+            if not supported(cfg):
+                raise CenterError("缓存开关仅适用于本机 Native 引擎的 Torii 模型")
+            if not self.runtime.preparing:
+                try:
+                    apply(cfg["tag_url"], settings)
+                    live = True
+                except NativeCacheUnavailable:
+                    # worker 可能正处在分片间的模型卸载窗口；保存值，
+                    # 新 Native 服务启动时会再应用这组设置。
+                    pass
+                except (RuntimeError, ValueError) as exc:
+                    raise CenterError(str(exc)) from exc
+            self.save_config(**settings)
+        return {"state": self.snapshot(), "live": live}
+
     def duty_feedback(self):
         from ..storage.atomic import read_json
         feedback = read_json(self.dir / 'duty-feedback.json') if self.running else None
         if feedback and feedback.get('at', 0) >= self._spawn_at:
             return feedback
 
-    def progress(self) -> dict:
+    def progress(self, *, include_stopped=False) -> dict:
         # current 文件保留给续做、交付记录和本地探测；待机时不当实时进度上报。
-        if not self.running:
+        if not self.running and not include_stopped:
             return {}
         try:
             root = Path(self.config()["out_dir"]).resolve()
@@ -275,6 +311,7 @@ class Center:
                         and isinstance(total_bytes, int) and total_bytes >= 0):
                     data.update(download_done_bytes=done_bytes, download_total_bytes=total_bytes,
                                 download_updated_ago_s=round(max(0, time.time() - transfer_updated), 1))
+                    data['download_ready'] = transfer.get('ready') is True
             prefetch = read_json(root / '.fox-prefetch.json')
             if (isinstance(prefetch, dict)
                     and prefetch.get('status') in ('downloading', 'ready', 'failed', 'interrupted')
@@ -287,7 +324,9 @@ class Center:
                     download_total = prefetch_progress.get('total_bytes') if isinstance(prefetch_progress, dict) else None
                     download_updated = prefetch_progress.get('updated_at') if isinstance(prefetch_progress, dict) else None
                     prefetch_data = {key: prefetch[key] for key in ('lease_id', 'repo', 'package', 'status')}
-                    if (type(download_done) is int and download_done >= 0
+                    if (isinstance(download_updated, (int, float))
+                            and download_updated >= prefetch.get('started_at', 0)
+                            and type(download_done) is int and download_done >= 0
                             and type(download_total) is int and download_total >= 0):
                         prefetch_data.update(download_done_bytes=download_done,
                                              download_total_bytes=download_total)
@@ -560,6 +599,8 @@ class Center:
         (Path(cfg['out_dir']) / '.fox-current.json').unlink(missing_ok=True)
         env = self._env(cfg)
         env['LULYNX_CENTER_DUTY_CONFIG'] = str(self.cfg_path.resolve())
+        if self.runtime.active:
+            env['LULYNX_CENTER_GUARD_SESSION'] = self.runtime.guard_session
         env["FOXLABEL_STOP_FILE"] = str(self.dir / "stop-request")
         env['FOXLABEL_KEEP_LEASES_ON_STOP'] = '1'
         env["FOXLABEL_DRAIN_FILE"] = str(self.dir / "drain-request")
@@ -569,6 +610,13 @@ class Center:
         # 独立进程组：停止时要连 worker 起的孙进程（真正在打标、写产物的那个）
         # 一起收，否则"已停止"只是杀掉了父进程，见 _kill_tree。
         extra = {} if os.name == "nt" else {"start_new_session": True}
+        from ..center_runtime.resident_client import ENV as RESIDENT_DIR
+        from tempfile import TemporaryDirectory
+        resident = getattr(self.runtime, "resident", None) if cfg.get("lease_execution") else None
+        channel = TemporaryDirectory(prefix="tagger-native-") if resident else None
+        env.pop(RESIDENT_DIR, None)
+        if channel:
+            env[RESIDENT_DIR] = channel.name
         try:
             self._proc = spawn_owned(
                 argv, cwd=str(ROOT), env=env, stdout=subprocess.PIPE,
@@ -576,11 +624,13 @@ class Center:
                 errors="replace", bufsize=1, **extra)
         except OSError as exc:
             self._proc = None
+            if channel:
+                channel.cleanup()
             raise CenterError(f"worker 起不来：{exc}") from exc
         self._started_at = time.time()
         self._spawn_at = time.time()
         self._last_rc = None
-        threading.Thread(target=self._pump, args=(self._proc,),
+        threading.Thread(target=self._pump, args=(self._proc, resident, channel),
                          name="center-log", daemon=True).start()
 
     def stop(self, report: bool = True) -> dict:
@@ -638,12 +688,18 @@ class Center:
             except subprocess.TimeoutExpired:
                 return None
 
-    def _pump(self, proc: subprocess.Popen) -> None:
+    def _pump(self, proc: subprocess.Popen, resident=None, channel=None) -> None:
         """收 stdout。页面靠它看进度，别在这里做任何会抛的事。"""
         try:
+            from ..center_runtime.resident_client import WAKE
             for line in proc.stdout or []:
+                if channel and line.rstrip() == WAKE:
+                    resident.respond(Path(channel.name))
+                    continue
                 self._push(line.rstrip("\n"))
         finally:
+            if channel:
+                channel.cleanup()
             # 用 wait() 而不是 poll()：管道读到头时进程往往还没被回收，
             # poll() 会返回 None —— 退出码就丢了，页面「上次退出码」永远空白，
             # worker 崩了也看不出来。
@@ -655,7 +711,8 @@ class Center:
                 if self._proc is proc:
                     self._last_rc = 0 if rc == EXIT_RELOAD else rc
                     self._proc = None
-                    self._push('[center] 分片执行进程已退出，准备释放显存' if rc == EXIT_RELOAD
+                    self._push('[center] 分片执行进程已退出，托管继续管理 Native 服务' if rc == EXIT_RELOAD and resident
+                               else '[center] 分片执行进程已退出，准备释放显存' if rc == EXIT_RELOAD
                                else f"[center] 进程结束，退出码 {rc}")
                     self._schedule_restart(rc)
 
@@ -674,7 +731,7 @@ class Center:
         if rc == EXIT_RELOAD and self.runtime.active:
             self._restarts = 0
             self._next_spawn = time.time() + 0.1
-            self._push('[center] 切换分片：卸载模型后自动续接，保留已下载文件')
+            self._push('[center] 切换分片：自动续接，保留已下载文件')
             return
         if not self.config().get("watchdog", True):
             return
@@ -750,9 +807,12 @@ class Center:
             self._status_call(timeout=2.5)
         connection = self.connection_snapshot() if linked else None
         from .center_runtime.artist_review import notice
+        review_notice = notice(self) if linked else None
+        if self.running and not (review_notice and review_notice.get('automatic_ignored')):
+            review_notice = None
         return {
             "linked": linked,
-            "artist_review": notice(self) if linked and not self.running else None,
+            "artist_review": review_notice,
             "online": bool(connection and connection['status'] == 'online'),
             "running": self.running,
             "user_id": ident.get("user_id") or "",
@@ -803,12 +863,12 @@ class Center:
             self._connection, self._connection_identity = ConnectionHealth(), identity_key
         connection = self._connection
         try:
-            from ..center_runtime.network import httpx_options
-            resp = httpx.post(f"{server.rstrip('/')}/api/v1/status",
-                              json={"user_id": body.get("user_id"),
-                                    "device_id": body.get("device_id"),
-                                    "secret": body.get("secret")},
-                              timeout=timeout, **httpx_options(server, self.config()))
+            from ..center_runtime.transport_http import post as center_post
+            resp = center_post(f"{server.rstrip('/')}/api/v1/status",
+                               json={"user_id": body.get("user_id"),
+                                     "device_id": body.get("device_id"),
+                                     "secret": body.get("secret")},
+                               timeout=timeout, values=self.config())
             try:
                 data = resp.json() if resp.content else {}
             except ValueError:
@@ -856,8 +916,8 @@ class Center:
         if not server:
             return None
         try:
-            from ..center_runtime.network import httpx_options
-            resp = httpx.post(f"{server.rstrip('/')}/api/v1/pool", json={}, timeout=6.0, **httpx_options(server, self.config()))
+            from ..center_runtime.transport_http import post as center_post
+            resp = center_post(f"{server.rstrip('/')}/api/v1/pool", json={}, timeout=6.0, values=self.config())
             if resp.status_code != 200:
                 return None
             got = resp.json()
@@ -875,6 +935,11 @@ class Center:
         from ..center_runtime.lease_state import snapshot as heartbeat_snapshot
         from ..center_runtime.delivery_state import snapshot as delivery_snapshot
         from ..fox_worker import client_version
+        from .center_runtime.lease_downloads import for_leases
+        from ..center_runtime.transport_routes import snapshot as transport_snapshot
+        leases = board.get('leases') or []
+        progress = self.progress(include_stopped=bool(leases))
+        delivery = delivery_snapshot(cfg['out_dir'])
         return {
             "client_version": client_version(),
             "task_setup_fields": self.setup_fields(cfg),
@@ -893,11 +958,13 @@ class Center:
             "credentials": self.credentials.snapshot(),
             "runtime": self.runtime.snapshot(),
             "connection": self.connection_snapshot() if self.identity().get('device_id') else None,
+            "transport": transport_snapshot(self.identity().get('server') or cfg['server'], cfg),
             "history": {"running": self.history.running, "status": self.history.status, "message": self.history.message},
-            "progress": self.progress(),
+            "progress": progress if self.running else {},
+            "lease_downloads": for_leases(leases, progress, delivery, self.running),
             "totals": dict(self._totals),
             "live_duty": self.duty_feedback(),
-            "delivery": delivery_snapshot(cfg['out_dir']),
+            "delivery": delivery,
             "cmd": self.build_cmd(cfg),
             "identity": self.identity(),
             "board": board,

@@ -98,3 +98,22 @@ def prepare(source, output, limit, cancel):
     if len(rows) < 4:
         raise ValueError('至少需要 4 张可读取的图片，请换一个样本目录或分片')
     return len(rows), rejected
+
+
+def repeat(sample, output, limit):
+    """复用固定图片填满测速窗口，避免小样本提前跑完。"""
+    with zipfile.ZipFile(sample) as source:
+        rows = [json.loads(line) for line in source.read('manifest.jsonl').decode('utf-8').splitlines() if line]
+        if not rows:
+            raise ValueError('并发测速样本为空')
+        files = list(dict.fromkeys(row['file'] for row in rows))
+        repeated = []
+        for index in range(limit):
+            row = dict(rows[index % len(rows)])
+            row['image_id'] = f'{index:06d}'
+            repeated.append(row)
+        with zipfile.ZipFile(output, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=1) as target:
+            for filename in files:
+                target.writestr(filename, source.read(filename), compress_type=zipfile.ZIP_STORED)
+            target.writestr('manifest.jsonl', '\n'.join(json.dumps(row, ensure_ascii=False) for row in repeated))
+    return len(repeated)

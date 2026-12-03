@@ -30,7 +30,9 @@ public sealed class PythonServer : IAsyncDisposable
     public string PythonPath { get; }
     public int Port { get; private set; }
     public bool IsRunning => _process is { HasExited: false };
-    public string Url => $"http://127.0.0.1:{Port}/";
+    // 旧版首页可能仍在 WebView2 缓存中；换启动地址，保留同源的本机设置。
+    private readonly string _launchId = Guid.NewGuid().ToString("N");
+    public string Url => $"http://127.0.0.1:{Port}/?launch={_launchId}";
 
     /// <summary>子进程 stdout/stderr 的尾部，出错时直接显示。</summary>
     public string LogTail

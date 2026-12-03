@@ -22,14 +22,17 @@ def prepare_metadata(directory):
     return directory
 
 
-def build_command(weights, projector, model, port, *, slots=1, device="auto"):
+def build_command(weights, projector, model, port, *, slots=1, device="auto",
+                  input_cache_enabled=False, prefix_cache_enabled=False):
     from ..qwen3vl.runtime import check_environment
     check_environment()
     metadata = prepare_metadata(weights.parent)
     spec = {"metadata": str(metadata), "gguf": str(weights), "mmproj": str(projector),
             "served_name": model, "device": device, "batch_size": min(MAX_BATCH_SIZE, max(1, int(slots))), "max_tokens": 2048,
             "temperature": .5, "top_p": .9, "max_pixels": 1_000_000, "context_capacity": 8192,
-            "batch_window_s": 0.1, "continuous_batching": True}
+            "batch_window_s": 0.1, "continuous_batching": True,
+            "input_cache_enabled": bool(input_cache_enabled),
+            "prefix_cache_enabled": bool(prefix_cache_enabled)}
     root = Path(__file__).resolve().parents[3]
     code = (f"import sys; sys.path.insert(0, {str(root)!r}); "
             "from tagger.runtime.kernel_cache import configure; configure(); "
@@ -52,11 +55,14 @@ def load_engine(spec):
     engine = CaptionEngine(spec["metadata"], spec["gguf"], spec["mmproj"], device=device,
                          max_pixels=spec["max_pixels"], context_capacity=spec["context_capacity"],
                          optimized=spec.get("optimized", "auto"), linear_backend=spec.get("linear_backend", "auto"),
-                         decode_graph=spec.get("decode_graph", True))
+                         decode_graph=spec.get("decode_graph", True),
+                         input_cache_enabled=spec.get("input_cache_enabled", False),
+                         prefix_cache_enabled=spec.get("prefix_cache_enabled", False))
     engine.runtime_info["batch_size"] = spec["batch_size"]
     engine.runtime_info["batch_window_s"] = spec.get("batch_window_s", 0.01)
     engine.runtime_info["continuous_batching"] = engine.supports_continuous
     engine.runtime_info["decode_graph"] = engine.decode_graph and engine.supports_continuous
+    engine.runtime_info["experimental_caches"] = engine.cache_snapshot()
     return engine
 
 

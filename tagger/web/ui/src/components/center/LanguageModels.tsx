@@ -38,7 +38,9 @@ export function LanguageModels({ value, onChange, catalog, disabled, setupFields
             {keys.map((key) => <option key={key} value={key}>{MODELS[key]}{readiness(key)}</option>)}
           </select>
         </SettingRow>
-        <SettingRow label={concurrencyLabel} help="0 表示自动；可针对两种模型分别设置，并发越高越占显存。">
+        <SettingRow label={concurrencyLabel} help={value.nl_engine === 'native'
+          ? '0 表示按本机资源自动探测。中英文分别记住档位，跨分片复用；填写数字可固定并发。'
+          : '0 表示自动；可针对两种模型分别设置，并发越高越占显存。'}>
           <input className="lx-input text-xs" type="number" min={0}
             max={value.nl_engine === 'native' ? 256 : 64} step={1}
             value={value[concurrency] || ''} placeholder="自动"

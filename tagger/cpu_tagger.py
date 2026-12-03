@@ -1102,7 +1102,6 @@ class WDEva02Tagger(TagBackend):
         x = torch.stack(list(tensors))
         if self.device and self.device != "cpu":
             x = x.to(self.device)
-        x = x.flip(1)  # RGB → BGR；WD 的三通道归一化参数相同。
         half = half_dtype(self.precision)
         if half is not None:
             x = x.to(half)

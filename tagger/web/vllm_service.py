@@ -845,9 +845,11 @@ class VllmService:
             r = httpx.get(f"{base}/health", timeout=3, trust_env=trust)
         except httpx.HTTPError as exc:
             out["error"] = f"连不上：{type(exc).__name__}: {exc}"
+            out["retryable"] = isinstance(exc, (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError))
             return out
         if r.status_code != 200:
             out["error"] = f"/health 返回 HTTP {r.status_code}"
+            out["retryable"] = r.status_code in (408, 425, 429, 500, 502, 503, 504)
             return out
         out["ok"] = True
         try:

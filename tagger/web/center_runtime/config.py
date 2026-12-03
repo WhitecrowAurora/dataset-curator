@@ -10,6 +10,7 @@ class ExecutionConfig(BaseModel):
 
     hosting_mode: Literal["active", "passive"] = "passive"
     allow_remote_tag_batch: bool = False
+    follow_task_models: bool = False
     allow_remote_concurrency: bool = False
     inference_source: Literal["local", "existing"] = "local"
     mode: Literal["both", "tag", "nl"] = "both"
@@ -19,6 +20,8 @@ class ExecutionConfig(BaseModel):
     tag_batch: int = Field(0, ge=0, le=128)
     nl_engine: Literal["llamacpp", "vllm", "native"] = "llamacpp"
     nl_model: str = ""
+    input_cache_enabled: bool = False
+    prefix_cache_enabled: bool = False
     nl_zh_model: Literal["", "qwen3vl-8b", "qwen3vl-8b-abliterated"] = ""
     nl_en_model: Literal["", "torii-gate-0.5", "qwen3vl-8b", "qwen3vl-8b-abliterated"] = ""
     nl_device: str = "auto"
@@ -79,7 +82,8 @@ class ExecutionConfig(BaseModel):
 EXECUTION_DEFAULTS = ExecutionConfig().model_dump()
 # 目录、身份、凭据和命令模板始终由本机管理。
 REPORT_FIELDS = set(EXECUTION_DEFAULTS) - {"hosting_mode", "resume_on_startup", "max_model_len",
-    "allow_remote_tag_batch", "allow_remote_concurrency", "nl_zh_model", "nl_en_model",
+    "allow_remote_tag_batch", "allow_remote_concurrency", "follow_task_models", "nl_zh_model", "nl_en_model",
+    "input_cache_enabled", "prefix_cache_enabled",
     "nl_zh_concurrency", "nl_en_concurrency"}
 # 模型、精度、目录和凭据由本机管理；服务端可调整吞吐参数。
 REMOTE_FIELDS = {"concurrency", "tag_batch"}

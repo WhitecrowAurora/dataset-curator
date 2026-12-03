@@ -79,6 +79,8 @@ class InferenceRuntime:
         self.local_required = False
         self.service_started: float | None = None
         self.verify_only = False
+        self.resident = False
+        self.service_key = None
 
     def _wait(self, cancel, snapshot, label):
         while True:
@@ -139,7 +141,8 @@ class InferenceRuntime:
         from ..jobs import MANAGER
         if MANAGER.running() is not None:
             raise ConfigError("已有本机打标任务正在运行，请先停止")
-        if self.owned_started is not None and cfg['inference_source'] == 'local':
+        if (self.owned_started is not None and cfg['inference_source'] == 'local'
+                and (not self.resident or not self.local_required)):
             self.phase("unloading_service", "卸载上一分片的模型，释放显存")
             self.stop(True)
         if cancel.is_set():
@@ -155,6 +158,12 @@ class InferenceRuntime:
             cfg["tag_model_dir"] = item["local_abs"]
             cfg["tag_model"] = item.get("repo")
         gpus = visible_gpus()
+        gpu = None
+        if self.local_required:
+            index = int(cfg["nl_device"][5:]) if cfg["nl_device"].startswith("cuda:") else 0
+            if cfg["nl_device"] != "cpu" and index < len(gpus):
+                gpu = gpus[index]
+                cfg["probe_gpu"] = (gpu.index, gpu.name, gpu.vram_gb)
         if cfg["tag_device"].startswith("cuda:") and int(cfg["tag_device"][5:]) >= len(gpus):
             raise ConfigError(f"设备 {cfg['tag_device']} 不存在")
         if cfg["mode"] == "tag" and cfg["tag_device"] == "auto":
@@ -193,7 +202,7 @@ class InferenceRuntime:
                 fitting = int(max(0, budget - weights_gb - 1) / per_slot_gb)
                 seqs = max(1, min(seqs or automatic, automatic, fitting))
             elif not seqs or auto_concurrency:
-                seqs = min(64, seqs or profile.max_num_seqs)
+                seqs = 6 if auto_concurrency and cfg["nl_engine"] == "native" else min(64, seqs or profile.max_num_seqs)
             cfg["concurrency"] = seqs
             cfg["gpu_mem"] = cfg["gpu_mem"] or min(profile.gpu_memory_utilization, 0.8 if same_card else 0.9)
             if cfg["nl_engine"] == "native":
@@ -220,9 +229,16 @@ class InferenceRuntime:
             self._start_service(cfg, opts, cancel)
         elif cfg["mode"] != "tag":
             self.phase("checking_service", "连接已有模型服务")
-            probe = VLLM.probe(cfg["tag_url"])
-            if not probe.get("ok"):
-                raise ConfigError(probe.get("error") or "已有服务无法连接")
+            for delay in (2, 5, 0):
+                probe = VLLM.probe(cfg["tag_url"])
+                if probe.get("ok"):
+                    break
+                error = probe.get("error") or "已有服务无法连接"
+                if not delay or not probe.get("retryable"):
+                    raise ConfigError(error)
+                self.phase("checking_service", f"{error}，{delay} 秒后重试")
+                if cancel.wait(delay):
+                    raise Cancelled("已停止准备")
             cfg["concurrency"] = cfg["concurrency"] or 2
         else:
             cfg["concurrency"] = cfg["concurrency"] or max(2, cfg["tag_batch"] or 4)
@@ -242,6 +258,11 @@ class InferenceRuntime:
                 self.log("TAG 模型无法在 GPU 加载，回退 CPU。")
                 cfg["tag_device"] = "cpu"
                 check(cfg, token, cancel)
+        if (gpu is None and cfg["mode"] != "nl" and cfg["tag_backend"] != "none"
+                and cfg["tag_device"].startswith("cuda:")):
+            gpu = gpus[int(cfg["tag_device"][5:])]
+        if gpu is not None:
+            cfg.update(guard_gpu_index=gpu.index, guard_gpu_name=gpu.name)
         if cancel.is_set():
             raise Cancelled("已停止准备")
         return cfg
@@ -249,7 +270,23 @@ class InferenceRuntime:
     def _prepare_torii(self, cfg, token, cancel, gpus):
         from .. import torii_service
 
-        plan = torii_service.plan(cfg["nl_engine"], cfg["nl_precision"], cfg["concurrency"])
+        requested = cfg["concurrency"]
+        if cfg.get("auto_nl_concurrency") and cfg["nl_engine"] == "native" and not requested:
+            index = int(cfg["nl_device"][5:]) if cfg["nl_device"].startswith("cuda:") else 0
+            requested = 1
+            if cfg["nl_device"] != "cpu" and index < len(gpus):
+                gpu = gpus[index]
+                # Reuse the reservation of our warm Torii instance; its own weights
+                # are already counted in current device usage.
+                live = VLLM.snapshot() if self.resident and self.owned_started is not None else {}
+                opts = live.get("overrides") or {}
+                if (live.get("started") == self.owned_started and opts.get("model") == torii_service.KEY
+                        and opts.get("device") == cfg["nl_device"]):
+                    requested = min(6, opts.get("slots") or 2)
+                else:
+                    free = free_vram_gb(gpu.index)
+                    requested = 6 if free is not None and free >= 14 else 4 if free is not None and free >= 11 else 2
+        plan = torii_service.plan(cfg["nl_engine"], cfg["nl_precision"], requested)
         if not plan["ok"]:
             raise ConfigError(plan["error"])
         item = torii_service.model_entry()
@@ -283,7 +320,17 @@ class InferenceRuntime:
         self._start_service(cfg, opts, cancel)
 
     def _start_service(self, cfg, opts, cancel):
-        self.phase("starting_service", "启动 NL 模型服务")
+        key = None
+        if self.resident:
+            from .resident import service_key
+            key = service_key(cfg, opts)
+            if self.owned_started is not None and self.service_key == key and self.healthy():
+                state = VLLM.snapshot()
+                cfg.update(runtime_fingerprint=state["fingerprint"], tag_url=state["url"],
+                           concurrency=state["fingerprint"].get("slots") or cfg["concurrency"])
+                self.log("[Native] 复用已预热的模型服务")
+                return
+            self.phase("starting_service", f"Native 服务启动中 · {opts['model']}")
         port = urlsplit(cfg["tag_url"]).port or 8000
         with GPU_START_LOCK:
             if cancel.is_set():
@@ -299,6 +346,8 @@ class InferenceRuntime:
                 state = VLLM.snapshot()
             if state["status"] in ("starting", "ready"):
                 matches = state["port"] == port and all(state["overrides"].get(k) == v for k, v in opts.items())
+                if self.resident and self.owned_started != state["started"]:
+                    raise ConfigError("本机已有独立模型服务，请先停止后再托管 Native")
                 if self.verify_only and self.owned_started != state["started"]:
                     if matches and state["status"] == "ready":
                         return
@@ -310,7 +359,8 @@ class InferenceRuntime:
                 self.stop(True)
             if cancel.is_set():
                 raise Cancelled("已停止准备")
-            self.phase("starting_service", "启动 NL 模型服务")
+            if not self.resident:
+                self.phase("starting_service", "启动 NL 模型服务")
             state = VLLM.start(port=port, **opts)
             self.owned_started = state["started"]
             self.service_started = state["started"]
@@ -322,10 +372,28 @@ class InferenceRuntime:
             for line in state.get('log_tail', [])[-30:]:
                 self.log('[NL] ' + line)
             raise
+        if opts.get("engine") == "native":
+            from ..torii_service import KEY as TORII_KEY
+            if opts.get("model") == TORII_KEY:
+                from .native_cache import apply, current_preferences
+                preferences = current_preferences(cfg)
+                try:
+                    apply(cfg["tag_url"], preferences)
+                except (RuntimeError, ValueError) as exc:
+                    raise ConfigError(f"Native 缓存设置未能应用：{exc}") from exc
+                self.log("[NL] Native 缓存设置已应用："
+                         f"图像预处理 {'开' if preferences['input_cache_enabled'] else '关'}，"
+                         f"前缀 KV {'开' if preferences['prefix_cache_enabled'] else '关'}")
         if cfg["nl_engine"] in ("llamacpp", "native"):
             cfg["concurrency"] = ready.get("fingerprint", {}).get("slots") or cfg["concurrency"]
         cfg["tag_url"] = f"http://127.0.0.1:{port}"
         cfg["runtime_fingerprint"] = ready.get("fingerprint") or {}
+        if self.resident:
+            from .resident import warmup
+            self.phase("warming_service", f"Native 服务预热中 · {opts['model']}")
+            warmup(cfg)
+            self.service_key = key
+            self.log("[Native] 预热完成，服务已常驻")
 
     def _prepare_weights(self, cfg, profile, token, cancel):
         key = cfg["nl_model"]

@@ -55,6 +55,8 @@ class HairWorkflowSettings(BaseModel):
     memory_reserve_gb: float = Field(default=0, ge=0, le=1024)
     torii_dir: str = "models/nl/torii-gate-0.5"
     torii_engine: Literal["llamacpp", "native"] = "llamacpp"
+    native_input_cache_enabled: bool = False
+    native_prefix_cache_enabled: bool = False
     qwen_dir: str = "models/nl/qwen3vl-8b-abliterated/qwen3vl-8b-abliterated-Q6_K.gguf"
     torii_url: str = ""
     torii_model: str = "ToriiGate-0.5"

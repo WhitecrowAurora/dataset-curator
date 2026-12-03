@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import threading
 import time
+from uuid import uuid4
 from pathlib import Path
 
 from .config import execution_config
@@ -15,6 +16,7 @@ class Controller:
         self.center = center
         self.lock = threading.RLock()
         self.active = False
+        self.guard_session = ""
         self.preparing = False
         self.stopping = False
         self.status = "stopped"
@@ -24,6 +26,7 @@ class Controller:
         self.thread = None
         self.session: ManagedSession | None = None
         self.inference = InferenceRuntime(center._push, self.phase)
+        self.resident = None
         self.resolved = {}
         self._capabilities = None
         self._capabilities_at = 0.0
@@ -36,7 +39,11 @@ class Controller:
 
     @property
     def working(self):
-        return (self.preparing or self.stopping or self.center.running or bool(getattr(self.center, '_next_spawn', 0))
+        return self._busy or bool(getattr(self.center, '_next_spawn', 0))
+
+    @property
+    def _busy(self):
+        return (self.preparing or self.stopping or self.center.running
                 or self.center.history.running or bool(getattr(self.center, 'task_setup', None) and self.center.task_setup.running))
 
     def phase(self, status, message=""):
@@ -48,7 +55,7 @@ class Controller:
     def snapshot(self):
         cfg = self.center.config()
         return {"active": self.active, "status": self.status, "message": self.message,
-                "error": self.error, "preparing": self.preparing,
+                "error": self.error, "preparing": self.preparing, "stopping": self.stopping,
                 "hosting_mode": cfg["hosting_mode"],
                 "telemetry": self.telemetry.value, "probe": self.probe_result,
                 "pending_action": self.pending[0]["action"] if self.pending else "",
@@ -77,19 +84,31 @@ class Controller:
             if request_start:
                 session.request_start(force=force)
             self.active = True
+            self.guard_session = uuid4().hex
             self.error = ""
             self.session = session
             self.pending = None
             self.cancel = threading.Event()
             self._capabilities = None
             self.phase("managed_idle", "设备已托管，等待中心指令")
+            self._native_session()
+
+    def _native_session(self):
+        from ...center_runtime.nl_execution import supported
+        from .resident import ResidentSession
+        cfg = self.center.config()
+        if self.resident is None and cfg.get("nl_engine") == "native" and supported(cfg):
+            self.resident = ResidentSession(self.center)
+            self.resident.anticipate(cfg)
 
     def resume(self, *, force=False):
         with self.lock:
             if not self.active or not self.session or self.session.closed:
                 raise ValueError('请先开始托管')
-            if self.center.running or self.center.history.running or self.pending or self.preparing or self.stopping:
-                raise ValueError('请等待当前执行或调整结束')
+            if self.stopping:
+                raise ValueError('正在停止并保存当前分片，请稍后再继续')
+            if self.center.running or self.center.history.running or self.pending or self.preparing:
+                raise ValueError('当前分片或调整仍在收尾，请完成后再继续')
             # 显式恢复取代失败后的待重启计时，由中心确认后再启动。
             with self.center._lock:
                 self.center._next_spawn = 0.0
@@ -129,6 +148,8 @@ class Controller:
             cancel = self.cancel
             self.thread = threading.Thread(target=self._prepare, args=(cfg, cancel, command, self.session),
                                            name="center-prepare", daemon=True)
+            if self.session:
+                self._native_session()
             self.thread.start()
 
     def _prepare(self, cfg, cancel, command, session):
@@ -191,7 +212,10 @@ class Controller:
                 self.pending = None
             (self.center.dir / "drain-request").unlink(missing_ok=True)
             self.center.history.cancel.set()
+            resident, self.resident = self.resident, None
         try:
+            if resident:
+                resident.close()
             self.center._stop_worker()
             self.inference.stop(self.center.config()["stop_service"])
             history_thread = self.center.history.thread
@@ -236,9 +260,9 @@ class Controller:
         if self.session and not self.session.closed:
             self.session.connection_notice()
         self.telemetry.refresh()
-        if self.pending and not self.working:
+        if self.pending and not self._busy:
             with self.lock:
-                if not self.active or self.stopping or not self.pending or self.working:
+                if not self.active or not self.pending or self._busy:
                     return
                 command, session = self.pending
                 self.pending = None
@@ -247,6 +271,8 @@ class Controller:
                     try:
                         if any(not self.center.config().get('allow_remote_'+key,False) for key in command['config']):
                             raise ValueError('本机已关闭对应远程并发授权，调整未应用')
+                        if self.resident:
+                            self.resident.release()
                         self.inference.stop(True)
                         self.center.save_config(**command["config"])
                         self.resolved = {}
@@ -307,11 +333,12 @@ class Controller:
             self._capabilities["nl_language_plan_v2"] = language_models
             self._capabilities["nl_language_plan_v3"] = language_models
             self._capabilities["nl_language_models"] = model_preferences(config)
+            self._capabilities["follow_task_models"] = bool(config.get("follow_task_models") and lease_execution(config))
             setup = config.get("task_setup") or {}
             task_weights = []
             if isinstance(setup, dict) and setup.get("identity") == self.center.identity_key():
                 for row in setup.get("rows", []):
-                    if (not isinstance(row, dict) or row.get("role") not in ("zh", "en")
+                    if (not isinstance(row, dict) or row.get("role") not in ("nl", "zh", "en")
                             or not isinstance(row.get("model"), str) or not row["model"]
                             or not isinstance(row.get("precision"), str)
                             or not isinstance(setup.get("repo"), str) or not setup["repo"]
@@ -457,6 +484,8 @@ class Controller:
         self.phase("probing", "使用本机已有图片探测并发")
         def execute():
             try:
+                if self.resident:
+                    self.resident.release()
                 self.probe_result = run(self.center, self.inference, self.cancel, self.phase)
                 if session:
                     session.record(command, "applied")

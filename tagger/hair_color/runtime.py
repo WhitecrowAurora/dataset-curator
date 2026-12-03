@@ -24,6 +24,7 @@ class ReviewRuntime:
         self.startup_lock = None
         self.fingerprint = {}
         self.identity = None
+        self.native_cache_settings = {"input_cache_enabled": False, "prefix_cache_enabled": False}
 
     def stop(self):
         process = self.process
@@ -120,7 +121,9 @@ class ReviewRuntime:
             from ..runtime.kernel_cache import environment as kernel_environment
             child_env = kernel_environment(self.root, child_env)
             child_env['PYTHONIOENCODING'] = 'utf-8'
-            command, native_info = build_command(weights[0], projectors[0], model, port, slots=slots, device=worker_device)
+            command, native_info = build_command(
+                weights[0], projectors[0], model, port, slots=slots, device=worker_device,
+                **self.native_cache_settings)
         log = Path(log_path) if log_path else self.root / "run" / f"hair-{kind}.log"
         log.parent.mkdir(parents=True, exist_ok=True)
         if on_tick:
@@ -159,3 +162,31 @@ class ReviewRuntime:
                                                "mtime_ns": binary.stat().st_mtime_ns},
                             "model_revision": native_info["model_revision"] if native_info else None}
         return self.url, model
+
+    def configure_native_caches(self, *, input_cache_enabled, prefix_cache_enabled):
+        with self.startup_lock or nullcontext():
+            previous = self.native_cache_settings
+            self.native_cache_settings = {
+                "input_cache_enabled": bool(input_cache_enabled),
+                "prefix_cache_enabled": bool(prefix_cache_enabled),
+            }
+            try:
+                return self._configure_native_caches()
+            except Exception:
+                self.native_cache_settings = previous
+                raise
+
+    def _configure_native_caches(self):
+        process = self.process
+        if not (process and process.poll() is None and self.fingerprint.get("engine") == "native"):
+            return None
+        import httpx
+
+        response = httpx.put(
+            self.url + "/runtime/cache",
+            json=self.native_cache_settings,
+            timeout=15,
+            trust_env=False,
+        )
+        response.raise_for_status()
+        return response.json()

@@ -24,6 +24,7 @@ def create_app(spec, engine_factory=load_engine, *, request_factory=caption_requ
     @asynccontextmanager
     async def lifespan(app):
         engine = await asyncio.to_thread(engine_factory, spec)
+        app.state.engine = engine
         requested = spec["batch_size"]
         capacity = getattr(engine, "batch_capacity", None)
         batch_size = capacity(requested) if capacity else requested
@@ -43,6 +44,7 @@ def create_app(spec, engine_factory=load_engine, *, request_factory=caption_requ
             yield
         finally:
             await scheduler.close()
+            app.state.engine = None
 
     app = FastAPI(lifespan=lifespan)
 
@@ -56,6 +58,30 @@ def create_app(spec, engine_factory=load_engine, *, request_factory=caption_requ
     def runtime_version():
         info = getattr(app.state, "runtime_info", None)
         return {"version": version, **({"runtime": info} if info else {})}
+
+    @app.put("/runtime/cache")
+    async def runtime_cache(request: Request):
+        engine = getattr(app.state, "engine", None)
+        configure = getattr(engine, "configure_cache", None)
+        if not callable(configure):
+            raise HTTPException(404, "当前推理引擎不支持运行时缓存切换")
+        try:
+            body = await request.json()
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(400, "缓存设置必须是 JSON 对象") from exc
+        keys = {"input_cache_enabled", "prefix_cache_enabled"}
+        if (not isinstance(body, dict) or set(body) != keys
+                or any(type(body[key]) is not bool for key in keys)):
+            raise HTTPException(422, "缓存设置必须包含两个布尔值：input_cache_enabled 和 prefix_cache_enabled")
+        try:
+            snapshot = configure(input_cache_enabled=body["input_cache_enabled"],
+                                 prefix_cache_enabled=body["prefix_cache_enabled"])
+        except (TypeError, ValueError, RuntimeError) as exc:
+            raise HTTPException(409, f"Native 缓存切换失败：{exc}") from exc
+        runtime_info = getattr(app.state, "runtime_info", None)
+        if runtime_info is not None:
+            runtime_info["experimental_caches"] = snapshot
+        return {"experimental_caches": snapshot}
 
     @app.get("/v1/models")
     def models():

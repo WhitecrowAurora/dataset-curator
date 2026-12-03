@@ -18,6 +18,7 @@ class Liveness(threading.Thread):
     def run(self):
         observed = {'last_success_at': None, 'error': '', 'in_flight': False}
         while not self.cancel.is_set():
+            self.state.progress_changed.clear()
             observed.update(in_flight=True, next_at=None)
             publish(self.leases, observed)
             try:
@@ -39,8 +40,9 @@ class Liveness(threading.Thread):
                 observed['error'] = '心跳上报失败，租约没有续期；正在自动重试'
             observed.update(in_flight=False, next_at=time.time() + INTERVAL)
             publish(self.leases, observed)
-            if self.cancel.wait(INTERVAL):
+            if self.cancel.is_set():
                 break
+            self.state.progress_changed.wait(INTERVAL)
         observed.update(in_flight=False, next_at=None)
         publish(self.leases, observed)
 
@@ -49,6 +51,7 @@ class Liveness(threading.Thread):
 
     def finish(self):
         self.cancel.set()
+        self.state.progress_changed.set()
         self.join(timeout=10)
 
     def __enter__(self):

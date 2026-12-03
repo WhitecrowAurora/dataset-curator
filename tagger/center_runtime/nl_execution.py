@@ -18,7 +18,7 @@ LEGACY_MODEL_REQUIRED = "本次任务需要 Qwen3-VL，请下载并量化"
 
 
 def supported(cfg):
-    return (cfg.get("inference_source") == "local" and cfg.get("mode") != "tag"
+    return (cfg.get("inference_source") == "local" and (cfg.get("mode") != "tag" or cfg.get("follow_task_models"))
             and not cfg.get("cmd_template")
             and (cfg.get("mode") != "both" or cfg.get("tag_backend") != "none"))
 
@@ -27,25 +27,48 @@ def client_settings(cfg):
     fields = ("mode", "tag_backend", "tag_device", "tag_precision", "tag_model_dir",
               "tag_model", "runtime_fingerprint")
     return {**{field: cfg.get(field) for field in fields},
+            "guard_gpu_index": cfg.get("guard_gpu_index"),
+            "guard_gpu_name": cfg.get("guard_gpu_name"),
+            **({"native_probe": cfg["native_probe"]} if cfg.get("native_probe") else {}),
             **({"timeout": cfg["timeout"]} if "timeout" in cfg else {}),
             "caption_format": cfg.get("caption_format", ""),
             "url": cfg["tag_url"], "model_name": cfg["served_name"],
             "tag_batch": cfg["tag_batch"] or 1, "concurrency": cfg["concurrency"] or 2}
 
 
-def ready_precision(model, preferred=""):
+def ready_precision(model, preferred="", *, cfg=None):
     from ..web import models, torii_service
 
     if model == torii_service.KEY:
-        return "q6" if torii_service.model_entry()["ready"] else None
+        ready = torii_service.model_entry()["ready"]
+        return "q6" if ready or cfg and cfg.get("auto_download") else None
     item = models._entry("vlm", model)
+    if cfg and cfg.get("nl_engine") == "native" and preferred in ("fp16", "bf16", "fp8", "int8", "w4a16"):
+        if preferred == "w4a16":
+            can_prepare = item.get("raw_ready") or cfg.get("auto_download")
+            return preferred if item.get("quantized") or cfg.get("auto_quantize") and can_prepare else None
+        return preferred if item.get("raw_ready") or cfg.get("auto_download") else None
+    if preferred == "f16":
+        if "f16" in item["gguf_ready"]:
+            return preferred
+        return preferred if cfg and cfg.get("auto_quantize") and (
+            item.get("raw_ready") or cfg.get("auto_download")) else None
     if preferred in ("q4", "q5", "q6", "q8"):
-        return preferred if preferred in item["gguf_ready"] else None
-    return next((tier for tier in ("q4", "q6", "q8")
-                 if tier in item["gguf_ready"]), None)
+        if preferred in item["gguf_ready"]:
+            return preferred
+        can_prepare = item.get("raw_ready") or cfg and cfg.get("auto_download")
+        can_quantize = cfg and cfg.get("auto_quantize") and preferred in ("q4", "q6", "q8")
+        return preferred if can_prepare and can_quantize else None
+    ready = next((tier for tier in ("q4", "q6", "q8") if tier in item["gguf_ready"]), None)
+    if ready:
+        return ready
+    return "q6" if cfg and cfg.get("auto_quantize") and (
+        item.get("raw_ready") or cfg.get("auto_download")) else None
 
 
 def model_preferences(cfg):
+    if cfg.get("follow_task_models"):
+        return {"zh": "", "en": ""}
     return {language: cfg.get(f"nl_{language}_model", "") for language in ("zh", "en")}
 
 
@@ -137,6 +160,15 @@ class ModelRouteError(RuntimeError):
 def task_config(cfg, lease):
     """只将已验证的本机文件交给匹配的仓库和任务。"""
     cfg = dict(cfg)
+    overrides = lease.get("task_models") or {}
+    if overrides:
+        if not cfg.get("follow_task_models") or not supported(cfg):
+            raise ValueError("本租约指定了模型或精度，请开启跟随派单后续做")
+        if not isinstance(overrides, dict) or set(overrides) - {"tag_backend", "tag_precision", "nl_model", "nl_precision"}:
+            raise ValueError("租约模型字段无效")
+        from ..web.center_runtime.config import execution_config
+        cfg.update(overrides)
+        execution_config(cfg)
     setup = cfg.pop("task_setup", {})
     if (setup.get("repo") != lease.get("repo") or not setup
             or setup.get("package") and setup["package"] != lease.get("package")):
@@ -144,16 +176,18 @@ def task_config(cfg, lease):
     plan = lease.get("nl_language_plan") or {}
     entries = setup["rows"]
     if plan.get("models"):
-        if any(row["role"] in ("zh", "en") and plan["models"].get(row["role"]) != row["model"]
+        if not cfg.get("follow_task_models") and any(row["role"] in ("zh", "en") and plan["models"].get(row["role"]) != row["model"]
                for row in entries):
             return cfg
         cfg["task_weights"] = {row["role"]: row for row in entries if row["role"] in ("zh", "en")
-                               and cfg.get(f"nl_{row['role']}_model") in ("", row["model"])}
+                               and plan["models"].get(row["role"]) == row["model"]
+                               and (not overrides.get("nl_precision") or overrides["nl_precision"] == row["precision"])
+                               and (cfg.get("follow_task_models") or cfg.get(f"nl_{row['role']}_model") in ("", row["model"]))}
     for row in entries:
         if row["role"] == "nl" and not plan.get("models") and cfg.get("nl_model") == row["model"]:
             if cfg.get("nl_precision") == row["precision"]:
                 cfg["weight_binding"] = row
-            elif "repo" in row["locks"]:
+            elif "repo" in row["locks"] and not cfg.get("follow_task_models"):
                 raise ValueError("精度已手动修改，请在任务快速配置助手中验证锁定仓库的对应权重")
     return cfg
 
@@ -172,7 +206,7 @@ def wait_models(plan, lease, out_dir, state, log, cfg, routes):
             if row:
                 precisions[language] = row["precision"] if all(Path(row[k]).is_file() for k in ("gguf", "mmproj")) else None
             else:
-                precisions[language] = ready_precision(model, preferred)
+                precisions[language] = ready_precision(model, preferred, cfg=cfg)
         if all(precisions.values()):
             if reported:
                 log("[NL] 所需模型已就绪，继续当前任务")
@@ -201,7 +235,10 @@ def wait_models(plan, lease, out_dir, state, log, cfg, routes):
 def execute(cfg, plan, precisions, parts, state, run, log, *, zh_runtime=None, on_stage=None):
     from ..web.center_runtime.inference import Cancelled, InferenceRuntime, ServiceStartError
 
-    runtime = InferenceRuntime(log, lambda phase, message: log("[NL] " + message))
+    from .resident_client import ENV, ResidentClient
+    channel = os.environ.get(ENV)
+    runtime = (ResidentClient(channel, state.stop) if channel else
+               InferenceRuntime(log, lambda phase, message: log("[NL] " + message)))
     token = os.environ.get("HF_TOKEN") or ""
     try:
         if plan is None:
@@ -209,7 +246,8 @@ def execute(cfg, plan, precisions, parts, state, run, log, *, zh_runtime=None, o
             if "nl" in parts:
                 log(f"[NL路由] 租约没有中心语言计划，使用本地默认 NL 模型 {cfg.get('nl_model') or '未指定'}")
             resolved = runtime.prepare({**cfg, "mode": mode}, token, state.stop)
-            return run(parts, resolved, "")
+            result = run(parts, resolved, "")
+            return 1 if state.stop.is_set() else result
         routes = [("tag", "", "")] if "tag" in parts else []
         routes.extend(("nl", language, plan["models"][language])
                       for language in ("en", "zh") if language in precisions)
@@ -219,7 +257,7 @@ def execute(cfg, plan, precisions, parts, state, run, log, *, zh_runtime=None, o
         current_model = ""
         for part, language, model in routes:
             if state.stop.is_set():
-                break
+                raise Cancelled("租约已停止")
             if on_stage:
                 on_stage(part, language)
             options = {**cfg, "mode": part}
@@ -227,7 +265,7 @@ def execute(cfg, plan, precisions, parts, state, run, log, *, zh_runtime=None, o
                 concurrency = cfg.get(f"nl_{language}_concurrency", cfg.get("concurrency", 0))
                 options.update(nl_model=model, nl_precision=precisions[language],
                                weight_binding=cfg.get("task_weights", {}).get(language),
-                               concurrency=concurrency, auto_download=False, auto_quantize=False,
+                               concurrency=concurrency,
                                max_model_len=0, gpu_mem=0)
                 if cfg.get("inference_source") == "local":
                     # 服务别名也参与客户端的 Torii 识别，不能沿用默认模型的别名。
@@ -279,21 +317,34 @@ def execute(cfg, plan, precisions, parts, state, run, log, *, zh_runtime=None, o
                     if state.stop.wait(MODEL_SWITCH_RETRY_DELAY_S):
                         raise Cancelled("已停止准备")
             if language:
+                if (options.get("auto_nl_concurrency") and cfg["nl_engine"] == "native"
+                        and cfg.get("inference_source") == "local"):
+                    fp = resolved.get("runtime_fingerprint") or {}
+                    resolved["native_probe"] = dict(language=language, model=model,
+                        precision=precisions[language], device=fp.get("device"), gpu=resolved.get("probe_gpu"),
+                        path=fp.get("model_path"), binding=options.get("weight_binding"),
+                        revision=fp.get("model_revision"), context=fp.get("max_model_len"),
+                        pixels=fp.get("max_pixels"), input_cache=resolved.get("input_cache_enabled"),
+                        prefix_cache=resolved.get("prefix_cache_enabled"))
                 actual_model = resolved.get("nl_model")
                 fingerprint_model = (resolved.get("runtime_fingerprint") or {}).get("model_id")
                 current_model = actual_model or model
                 log(f"[NL就绪] {label}路由模型 {current_model}；服务模型名 {resolved['served_name']}；"
                     f"服务指纹 {fingerprint_model or '未知'}")
-                log(f"[NL] {label}请求超时 {resolved['timeout']} 秒 · 实际并发 {resolved['concurrency']}")
+                timeout = resolved.get("timeout")
+                timeout_text = f"{timeout} 秒" if isinstance(timeout, (int, float)) and timeout > 0 else "客户端默认"
+                metric = "服务槽位上限" if resolved.get("native_probe") else "实际并发"
+                log(f"[NL] {label}请求超时 {timeout_text} · {metric} {resolved.get('concurrency', '未知')}")
                 log(f"[NL执行] 开始调用{label}模型 {model}")
             code = run([part], resolved, language)
             if language:
                 log(f"[NL执行] {label}模型执行结束，退出码 {code}")
             if code:
                 result = code
-        return result
+        return 1 if state.stop.is_set() else result
     except Cancelled:
         state.stop.set()
         return 1
     finally:
-        runtime.stop(True)
+        if not channel:
+            runtime.stop(True)

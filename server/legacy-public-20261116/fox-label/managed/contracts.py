@@ -125,7 +125,7 @@ def report(body):
         raise ManagedError("引擎能力格式不正确")
     clean["engines"] = [x for x in engines if x in ("llamacpp", "vllm", "native")]
     clean["actions"] = [x for x in caps.get("actions", []) if x in ("configure", "probe", "force_continue", "artist_review")]
-    for key in ('nl_language_plan_v1', 'nl_language_plan_v2', 'nl_language_plan_v3'):
+    for key in ('nl_language_plan_v1', 'nl_language_plan_v2', 'nl_language_plan_v3', 'follow_task_models'):
         if key not in caps:
             continue
         if type(caps[key]) is not bool:
@@ -142,7 +142,7 @@ def report(body):
     if 'nl_task_weights' in caps:
         rows = caps['nl_task_weights']
         from nl_language.store import EN_MODELS, LEGACY_ZH_MODEL, ZH_MODEL
-        allowed = {'zh': (LEGACY_ZH_MODEL, ZH_MODEL), 'en': EN_MODELS}
+        allowed = {'zh': (LEGACY_ZH_MODEL, ZH_MODEL), 'en': EN_MODELS, 'nl': EN_MODELS}
         if not isinstance(rows, list) or len(rows) > 64:
             raise ManagedError('任务模型就绪状态格式不正确')
         task_weights = []

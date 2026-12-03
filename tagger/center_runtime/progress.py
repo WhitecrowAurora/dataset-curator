@@ -75,10 +75,11 @@ class LanguageProgress:
 
 
 class ProgressWriter:
-    def __init__(self, path: Path, mode="both"):
+    def __init__(self, path: Path, mode="both", *, interval_s=1.0):
         from ..web.job_progress import OutputProgress
 
         self.path, self.mode = Path(path), mode
+        self.interval_s = max(0.01, float(interval_s))
         self.parts = OutputProgress()
         self.started = time.time()
         self.last = 0.0
@@ -113,7 +114,7 @@ class ProgressWriter:
                    ("done", "skipped", "failed", "blacklisted", "busy", "blank_skipped",
                     "artist_skipped", "excused"))
         end = bool(getattr(stats, "input_complete", done >= stats.total)) and done >= stats.total
-        if not final and not end and now - self.last < 1:
+        if not final and not end and now - self.last < self.interval_s:
             return
         self.last = now
         if self.totals:
@@ -126,14 +127,15 @@ class ProgressWriter:
                    "skipped": max(0, done - stats.done - stats.failed),
                    "elapsed_s": round(elapsed, 1), "rate_per_s": round(max(0, stats.done - getattr(stats, 'cached', 0)) / elapsed, 3),
                    "updated_at": now, "image_id": self.image_id, "finished": final,
-                   "nl_training_tokens": stats.nl_training_tokens,
-                   "nl_training_samples": stats.nl_training_samples,
-                   "nl_below_120": stats.nl_below_120,
-                   "shard_nl_training_tokens": stats.shard_nl_training_tokens,
-                   "shard_nl_training_samples": stats.shard_nl_training_samples,
-                   "shard_nl_below_120": stats.shard_nl_below_120,
-                   "refining": stats.refining, "refine_done": stats.refine_done,
-                   "refine_total": stats.refine_total,
+                   "nl_training_tokens": getattr(stats, "nl_training_tokens", 0),
+                   "nl_training_samples": getattr(stats, "nl_training_samples", 0),
+                   "nl_below_120": getattr(stats, "nl_below_120", 0),
+                   "shard_nl_training_tokens": getattr(stats, "shard_nl_training_tokens", 0),
+                   "shard_nl_training_samples": getattr(stats, "shard_nl_training_samples", 0),
+                   "shard_nl_below_120": getattr(stats, "shard_nl_below_120", 0),
+                   "refining": bool(getattr(stats, "refining", False)),
+                   "refine_done": getattr(stats, "refine_done", 0),
+                   "refine_total": getattr(stats, "refine_total", 0),
                    **{part: parts[part] for part in (("tag", "nl") if self.mode == "both" else (self.mode,))}}
         try:
             write_json(self.path, payload)

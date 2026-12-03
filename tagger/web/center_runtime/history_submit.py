@@ -1,5 +1,34 @@
 """一个按钮顺序核对已有产物；只创建核验会话，不启动打标。"""
+from contextlib import contextmanager, nullcontext
+import threading
+
 from .managed import ManagedSession
+
+
+@contextmanager
+def _keep_connected(session, state, inventory, cancel):
+    finished = threading.Event()
+    session_id = session.id
+
+    def heartbeat():
+        while not finished.wait(60):
+            if cancel.is_set() or session.closed:
+                return
+            try:
+                session.poll(state, {}, inventory=inventory)
+            except Exception as exc:
+                session.failed(exc)
+            if session.id != session_id:
+                cancel.set()
+                return
+
+    thread = threading.Thread(target=heartbeat, daemon=True, name="history-heartbeat")
+    thread.start()
+    try:
+        yield
+    finally:
+        finished.set()
+        thread.join()
 
 
 def execute(history, *, submit, reinject='', candidate_id=''):
@@ -42,12 +71,15 @@ def execute(history, *, submit, reinject='', candidate_id=''):
             task = None
             try:
                 history.phase('checking', f'核对并上报 {index}/{len(items)}：{item["package"]}')
-                session.poll(state, {}, inventory=[{k: item[k] for k in ('id','repo','package','fingerprint')}
-                                                   | {'status': item['local_status']}])
+                inventory = [{k: item[k] for k in ('id','repo','package','fingerprint')}
+                             | {'status': item['local_status']}]
+                session.poll(state, {}, inventory=inventory)
                 result = api(session.identity, '/api/v1/history/begin',
                              {'session_id': session.id, 'candidate_id': item['id'],'reinject':reinject}, timeout=120 if reinject else 20, retries=0)
                 task = result['task']
-                check(history, {'config': task}, session, history.cancel)
+                # 托管中的会话由 Controller 轮询；独立核对在长时间扫描或上传时自行报活。
+                with _keep_connected(session, state, inventory, history.cancel) if owned else nullcontext():
+                    check(history, {'config': task}, session, history.cancel)
             except Exception as exc:
                 message = center.credentials.redact(str(exc))
                 current = next((r for r in history.inventory.scan() if r['id']==item['id']), item)

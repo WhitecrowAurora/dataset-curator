@@ -83,16 +83,27 @@ def page(c, dispatch, device=None, ws_id=None, offset=0):
                     if stats is None:
                         from nl_language.statistics import summary
                         stats = language_stats[r['repo']] = summary(c, r['repo'])
+                    task_settings = {}
+                    if session and json.loads(session['capabilities']).get('follow_task_models') is True:
+                        from . import task_models
+                        task_settings = task_models.requested(
+                            {'nl': targets.get('nl', {})}, repository_configs.get(r['repo']), ['nl'])
+                    candidate_session = session
+                    if task_settings:
+                        candidate_session = {**dict(session), 'config': json.dumps(
+                            {**configuration, **task_settings})}
                     if policy['strategy'] == 'package':
                         count, _, _ = estimate(c, item, stats)
                         ratio = package_ratio(c, item, policy['target_zh_ratio'],
                                               package_seed(item), stats=stats, count=count)
-                        supported = compatible(c, device, session, item, policy,
-                                               package_ratio_value=ratio)
+                        supported = compatible(c, device, candidate_session, item, policy,
+                                               package_ratio_value=ratio,
+                                               preferred_precision=task_settings.get('nl_precision'))
                     else:
                         ratio = stats['next_zh_ratio']
-                        supported = compatible(c, device, session, item, policy,
-                                               image_ratio=ratio)
+                        supported = compatible(c, device, candidate_session, item, policy,
+                                               image_ratio=ratio,
+                                               preferred_precision=task_settings.get('nl_precision'))
                     model_requirements = required_models(policy_models(policy), ratio)
                     if not supported:
                         free = [part for part in free if part != 'nl']

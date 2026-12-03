@@ -81,10 +81,19 @@ def resume(cfg, lease, output, source):
     if any(': ' + part + ' 内容冲突' in problem for part in assigned
            for problem in (data.get('report') or {}).get('conflicts', [])):
         raise ValueError('中心产物有内容冲突，请管理员处理')
+    append_contexts = {}
+    for item in data.get('append_contexts', []):
+        if not isinstance(item, dict):
+            continue
+        image_id = str(item.get('image_id') or '')
+        payload = item.get('payload')
+        if image_id and isinstance(payload, dict) and isinstance(payload.get('caption'), str):
+            append_contexts[image_id] = payload
     done = {part: [r['image_id'] for r in normalized if r[part] or
                   r['outcomes'].get(part, {}).get('status') == 'excluded'] for part in ('tag', 'nl')}
     # 校验成功后一次替换两侧正文、决议和完成清单；空快照也覆盖旧快照。
-    write_json(output / NAME, {'rows': normalized, 'resolutions': decisions, 'done': done})
+    write_json(output / NAME, {'rows': normalized, 'resolutions': decisions,
+                               'append_contexts': append_contexts, 'done': done})
     return expected
 
 

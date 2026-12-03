@@ -16,7 +16,8 @@ def automatic(cfg, current):
     if not current or cfg.get('artist_conflict_policy') != 'force' or not cfg.get('auto_upload'):
         return False
     report = current['report']
-    if report.get('auto_force_failed'):
+    if report.get('auto_force_failed') and not (
+            cfg.get('ignore_artist_conflicts_and_continue') and pending(current)):
         return False
     if current['status'] != 'incomplete':
         return pending(current) or current['status'] == 'artist_review' and bool(report.get('registration'))
@@ -43,18 +44,25 @@ def retry_automatic(center):
 def notice(center):
     cfg = center.config()
     current = snapshot(cfg['out_dir'])
-    if not pending(current):
-        return None
-    review = current['report']['artist_reinject']
     runtime = center.runtime
-    handling = (runtime.active and automatic(cfg, current) and runtime.session
-                and runtime.session.status in ('online', 'connecting', 'retrying')
-                and can_auto(runtime.session))
-    return {'lease_id': current['lease_id'], 'package': current['package'], 'review': review,
-            'available': not (handling or runtime.working or runtime.pending or runtime.probing
-                              or getattr(center, 'leases', None) and center.leases.running
-                              or getattr(center, 'offline', None) and center.offline.running),
-            'message': current.get('error') or center.history.message}
+    if pending(current):
+        review = current['report']['artist_reinject']
+        handling = (runtime.active and automatic(cfg, current) and runtime.session
+                    and runtime.session.status in ('online', 'connecting', 'retrying')
+                    and can_auto(runtime.session))
+        return {'lease_id': current['lease_id'], 'package': current['package'], 'review': review,
+                'available': not (handling or runtime.working or runtime.pending or runtime.probing
+                                  or getattr(center, 'leases', None) and center.leases.running
+                                  or getattr(center, 'offline', None) and center.offline.running),
+                'message': current.get('error') or center.history.message}
+
+    from ...storage.atomic import read_json
+    saved = read_json(center.dir / 'artist-conflict-notice.json') or {}
+    if not saved.get('lease_id') or not saved.get('review'):
+        return None
+    return {'lease_id': saved['lease_id'], 'package': saved['package'], 'review': saved['review'],
+            'available': False, 'automatic_ignored': True,
+            'message': '该分片已保留冲突原文并继续派工，请稍后手动核对。'}
 
 
 def can_auto(session):
@@ -101,6 +109,8 @@ def execute(center, policy, current, command, session, auto=False):
     output = lease = None
     registered = False
     incomplete = False
+    ignored_review = None
+    resume_requested = False
     try:
         ids = current['report']['artist_reinject'].get('image_ids') or []
         review = current['report']['artist_reinject']
@@ -142,13 +152,34 @@ def execute(center, policy, current, command, session, auto=False):
                 raise ValueError('当前租约没有匹配的画师表')
             options = {**annotation, 'artist_inject_tags': 'tag' in assigned and annotation.get('artist_inject_tags'),
                        'artist_inject': 'nl' in assigned and annotation.get('artist_inject')}
-            report = rewrite(paths(output, lease['package'], isolated=True), expected, table,
-                             options, force=True, cancel=history.cancel)
-            if report['review_count']:
-                raise ReviewRequired(report, force=True)
+            try:
+                report = rewrite(paths(output, lease['package'], isolated=True), expected, table,
+                                 options, force=True, cancel=history.cancel)
+                if report['review_count']:
+                    raise ReviewRequired(report, force=True)
+            except ReviewRequired as exc:
+                if not auto or not cfg.get('ignore_artist_conflicts_and_continue'):
+                    raise
+                ignored_review = exc.report.get('artist_reinject')
+                if not ignored_review or not ignored_review.get('review_count'):
+                    raise
+                policy = 'ignore'
+                history.phase('checking', f"发现 {ignored_review['review_count']} 条画师前缀无法安全分离，保留原文并自动补报")
         from ...center_delivery import deliver, incomplete_detail, partially_labeled
         if not registration:
-            report = deliver(identity, lease, output, source=source, artist_policy=policy, track=False)
+            try:
+                report = deliver(identity, lease, output, source=source, artist_policy=policy, track=False)
+            except Exception as exc:
+                error_report = getattr(exc, 'report', None)
+                center_review = error_report.get('artist_reinject') if isinstance(error_report, dict) else None
+                if (not auto or policy != 'force'
+                        or not cfg.get('ignore_artist_conflicts_and_continue')
+                        or not isinstance(center_review, dict) or not center_review.get('review_count')):
+                    raise
+                ignored_review = center_review
+                policy = 'ignore'
+                history.phase('checking', f"中心发现 {ignored_review['review_count']} 条画师前缀无法安全分离，保留原文并自动补报")
+                report = deliver(identity, lease, output, source=source, artist_policy=policy, track=False)
             assigned = lease['assigned_parts']
             detail = incomplete_detail(report, assigned)
             partial = bool(detail and auto and partially_labeled(report, assigned))
@@ -172,17 +203,34 @@ def execute(center, policy, current, command, session, auto=False):
             body.update(reason=reason, fail_kind='incomplete', continue_partial=True)
         result = api(identity, '/api/v1/fail' if reason else '/api/v1/done', body, timeout=30, retries=2)
         accepted = {**current['report']['accepted_report'], 'artist_reviewed': {
-            'policy': policy, 'automatic': auto, 'image_ids': ids}}
+            'policy': policy, 'automatic': auto, 'image_ids': ids,
+            'automatic_ignore': bool(ignored_review)}}
         status = 'pending' if result.get('verification_pending') else 'completed'
         if reason:
             accepted['partial_registered'] = True
             status = 'incomplete'
         save(output, lease, status, error=reason, report=accepted)
+        if ignored_review and report.get('artist_reinject', {}).get('review_count'):
+            from ...storage.atomic import write_json
+            write_json(center.dir / 'artist-conflict-notice.json', {
+                'lease_id': lease['lease_id'], 'package': lease['package'],
+                'review': report['artist_reinject'],
+            })
         if status == 'completed':
             cleanup_download(output, lease['package'], center._push)
         registered = True
         history.phase('completed', (reason + '。已登记部分失败，等待下一片') if reason
                       else '补报完成，后续分片由中心按当前接单设置安排')
+        if ignored_review:
+            review = report.get('artist_reinject') or ignored_review
+            ids = '、'.join(review.get('image_ids') or ignored_review.get('image_ids') or [])
+            history.phase('completed', '发现画师冲突，已保留原文并继续派工，请手动核对'
+                          + (f'：{ids}' if ids else ''))
+            if (auto and session and runtime.active and runtime.session is session
+                    and can_auto(session)):
+                session.request_start()
+                resume_requested = True
+                history.phase('completed', '冲突原文已保留并补报，正在恢复自动接单')
         if command and session:
             session.record(command, 'applied')
     except Exception as exc:
@@ -195,7 +243,7 @@ def execute(center, policy, current, command, session, auto=False):
                 attempts = retained.get('auto_attempts', 0) + 1
                 transient = (isinstance(exc, (ConnectionError, TimeoutError, NetError))
                              or isinstance(exc, BlobClientError) and not exc.permanent
-                             or isinstance(exc, ApiError) and (exc.code in (408, 429) or exc.code >= 500))
+                             or isinstance(exc, ApiError) and (exc.code in (408, 425, 429) or exc.code >= 500))
                 retained.update(auto_force_failed=not transient or attempts >= 3 or history.cancel.is_set(),
                                 auto_attempts=attempts, auto_retry_at=time.time() + 5 * attempts)
             update_current(center.config()['out_dir'], current['lease_id'], error=message, report=retained)
@@ -209,7 +257,8 @@ def execute(center, policy, current, command, session, auto=False):
                 center._last_rc = 0
                 if runtime.active:
                     runtime.error = ''
-                    runtime.phase('managed_idle', '已补报，等待中心指令')
+                    runtime.phase('managed_idle', '已补报，等待中心确认恢复接单' if resume_requested
+                                  else '已补报，等待中心指令')
                 elif not auto:
                     try:
                         runtime.start(request_start=False)

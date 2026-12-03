@@ -6,6 +6,7 @@ import time
 def ensure_schema(c, dispatch):
     from .pending_results import SCHEMA as pending_schema
     c.executescript(pending_schema)
+    dispatch._add_columns(c, "leases", (("task_models", "TEXT"),))
     dispatch._add_columns(c, "leases", (("parts_json", "TEXT NOT NULL DEFAULT '[\"tag\",\"nl\"]'"),))
     c.executescript("""
     CREATE TABLE IF NOT EXISTS lease_parts (

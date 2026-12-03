@@ -1612,15 +1612,6 @@ class JobManager:
             raise RuntimeError("已有任务在跑。单卡上并行只会两个都慢，等它结束或先停止。")
 
         options = spec.pack_options()          # 先校验封包参数再扫盘，错得便宜
-        if spec.guard and not spec.check_space:
-            from ..config import ConfigError
-            from ..runtime.disk_space import require_space
-            try:
-                policy = guard_policy_for(spec)
-            except ConfigError:
-                pass  # 保留配置不可读时由 _make_guard 降级的既有行为。
-            else:
-                require_space(policy, spec.out_dir)
         if spec.guard and spec.guard_policy:
             # 阈值不合法要在建任务时就 400。跑进线程才抛的话，HTTP 已经回了
             # 202，页面上表现为"任务失败"，实际是表单填错（与 output_mode 同理）。

@@ -91,7 +91,7 @@ def deliver_with_retry(cfg, lease, out_dir, stop, *, artist_policy, log, inspect
             if exc.permanent:
                 raise
             failed(out_dir, lease, exc)
-            log(f"[回传] 暂时无法回传：{exc}；{delay}s 后自动续传")
+            log(f"[回传] 暂时无法回传：{exc.diagnostic()}；{delay}s 后自动续传")
             stop.wait(delay)
             delay = min(delay * 2, 300)
     raise BlobClientError("当前租约已不可继续使用，未提交的产物保留在本地", code=409)

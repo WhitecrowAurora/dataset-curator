@@ -72,12 +72,14 @@ def samples(center, limit=12):
     return result
 
 
-def _execute(cfg, sample, output, center, cancel, on_progress=None):
+def _execute(cfg, sample, output, center, cancel, on_progress=None, duration_s=None):
     from ...center_runtime.progress import read
 
     env = center._env(cfg)
     # 不领取租约，不读取正式产物；输出写进独立探测目录。
     env['FOXLABEL_PARTS'] = cfg['mode']
+    if duration_s is not None:
+        env['FOXLABEL_BENCHMARK_TIMED'] = '1'
     root = Path(__file__).resolve().parents[3]
     # 内嵌解释器忽略 cwd / PYTHONPATH，沿用 native 服务的显式模块加载方式。
     code = f"import sys; sys.path.insert(0, {str(root)!r}); from tagger.cli import main; sys.exit(main())"
@@ -85,18 +87,45 @@ def _execute(cfg, sample, output, center, cancel, on_progress=None):
             '--out-dir', str(output), '--progress-file', str(output / '.fox-progress'),
             '--mode', cfg['mode'], '--force', '--seed', '42', '--quiet', '--retry-budget', '0']
     output.mkdir(parents=True, exist_ok=True)
+    started = None
+    deadline = None
+    deadline_at = None
+    window_progress = {}
     with (output / 'execution.log').open('wb') as log:
         proc = spawn_owned(argv, cwd=str(root), env=env,
                            stdout=log, stderr=subprocess.STDOUT,
                            **({'start_new_session': True} if os.name != 'nt' else {}))
+        if duration_s is not None:
+            started = time.monotonic()
+            deadline = started + duration_s
+            deadline_at = time.time() + duration_s
         try:
-            while proc.poll() is None:
-                if cancel.wait(.25):
+            while True:
+                now = time.monotonic()
+                progress = read(output / '.fox-progress')
+                if deadline is not None and progress.get('updated_at', 0) <= deadline_at:
+                    window_progress = progress
+                reported_progress = progress
+                if deadline is not None:
+                    reported_progress = {**progress, 'window_elapsed_s': min(now - started, duration_s)}
+                if deadline is not None and now >= deadline:
+                    running = proc.poll() is None
+                    if on_progress:
+                        on_progress({**window_progress, 'window_elapsed_s': duration_s})
+                    if running:
+                        from ..center import _kill_tree
+                        _kill_tree(proc.pid, force=True)
+                        proc.wait(timeout=10)
+                    return {'rc': proc.returncode, **window_progress,
+                            'window_complete': not window_progress.get('finished'),
+                            'elapsed_s': duration_s, 'window_elapsed_s': duration_s}
+                if proc.poll() is not None:
+                    return {'rc': proc.returncode, **progress}
+                wait_s = min(.25, max(0, deadline - now)) if deadline is not None else .25
+                if cancel.wait(wait_s):
                     raise Cancelled('已停止并发探测')
                 if on_progress:
-                    on_progress(read(output / '.fox-progress'))
-            progress = read(output / '.fox-progress')
-            return {'rc': proc.returncode, **progress}
+                    on_progress(reported_progress)
         finally:
             if proc.poll() is None:
                 from ..center import _kill_tree

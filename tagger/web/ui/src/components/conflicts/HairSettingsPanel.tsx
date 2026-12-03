@@ -35,6 +35,19 @@ export function HairSettingsPanel({ captionMedia, concurrency }: {
     catch (e) { setError(String(e)) }
     finally { setBusy(false) }
   }
+  async function toggleNativeCache(key: 'native_input_cache_enabled' | 'native_prefix_cache_enabled', value: boolean) {
+    if (!settings) return
+    setBusy(true); setError(''); setNotice('')
+    try {
+      const latest = await hairApi.settings()
+      const saved = await hairApi.configure({ ...latest.settings, [key]: value })
+      delete changes.current[key]
+      setRuntime(saved)
+      setSettings((current) => current && { ...current, [key]: value })
+      setNotice('设置已保存；运行中的本机 Native 服务会即时切换')
+    } catch (e) { setError(String(e)) }
+    finally { setBusy(false) }
+  }
   const kinds = captionMedia === 'anime' ? ['torii'] as const : captionMedia === 'photo' ? ['qwen'] as const : ['torii', 'qwen'] as const
   return <SectionPanel title={captionMedia ? '分流描述模型' : '发色复核设置'} description={captionMedia
     ? '动漫 Torii / 真人 Qwen（修改后需保存）'
@@ -57,6 +70,14 @@ export function HairSettingsPanel({ captionMedia, concurrency }: {
       {captionMedia !== 'photo' && <SettingRow label="Torii 引擎" help="native 为实验性推理引擎">
         <select aria-label="Torii 引擎" className="lx-input text-xs" value={settings.torii_engine ?? 'llamacpp'} onChange={(e) => put('torii_engine', e.target.value as HairSettings['torii_engine'])}><option value="llamacpp">llama.cpp（默认）</option><option value="native">native（实验）</option></select>
       </SettingRow>}
+      {captionMedia !== 'photo' && settings.torii_engine === 'native' && !settings.torii_url && <>
+        <SettingRow label="Native 图像预处理缓存" help="缓存最近处理过的图片输入；关闭后立即清空缓存">
+          <ToggleRow checked={settings.native_input_cache_enabled} onChange={(v) => void toggleNativeCache('native_input_cache_enabled', v)} label="实验性缓存" />
+        </SettingRow>
+        <SettingRow label="Native 前缀 KV 缓存" help="复用相同文本前缀；首张会多算一次，图像长度不一致的批次会跳过">
+          <ToggleRow checked={settings.native_prefix_cache_enabled} onChange={(v) => void toggleNativeCache('native_prefix_cache_enabled', v)} label="实验性前缀缓存" />
+        </SettingRow>
+      </>}
       {captionMedia && captionMedia !== 'photo' && concurrency && <SettingRow label="Torii 并发"
         help={`${settings.torii_engine === 'native' ? 'native 支持 1~256' : 'llama.cpp 支持 1~64'}（自动为 2；并发越大越占显存）`}>
         <ConcurrencyControl {...concurrency} max={settings.torii_engine === 'native' ? 256 : 64} disabled={busy} />

@@ -38,7 +38,7 @@ export function BenchmarkChart({ state }: { state: BenchmarkState | null }) {
   }
   return <section className="bn-chart" aria-label="速度对比">
     <header className="bn-chart-head"><div><div className="bn-eyebrow">THROUGHPUT / CONCURRENCY</div><h2><TrendingUp size={19} />并发与速度</h2></div>
-      <span className="bn-chart-note">同批图片 · 独立预热 · 依次运行</span>
+      <span className="bn-chart-note">同批样本 · 独立预热 · 每档连续测量 60 秒</span>
     </header>
     <div className="bn-legend">{series.map((s, i) => <button key={s.id} aria-pressed={!hidden.includes(s.id)} aria-label={`显示曲线 ${String.fromCharCode(65 + i)}`} className={hidden.includes(s.id) ? 'is-hidden' : ''}
       onClick={() => { setHidden(v => v.includes(s.id) ? v.filter(id => id !== s.id) : [...v, s.id]); setHover(null) }}>

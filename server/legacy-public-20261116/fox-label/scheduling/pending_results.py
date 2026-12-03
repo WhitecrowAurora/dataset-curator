@@ -60,6 +60,10 @@ def finalize(c,repo,pkg,sha,report,device_id=None):
         quality_retry=bool(assigned & retry and assigned.issubset(complete | retry))
         if not full and device_id is None and not quality_retry:
             continue
+        if (not full and 'nl' in retry
+                and (report.get('nl_token_stats') or {}).get('status') == 'requeued'):
+            from diagnostics import store as execution_results
+            execution_results.mark_nl_quality_retry(c, row['lease_id'])
         for part in set(json.loads(row['parts_json'])) & complete:
             c.execute(f"UPDATE packages SET {part}_status='done',{part}_by=? WHERE repo=? AND id=?",
                       (row['device_id'],repo,pkg))

@@ -26,6 +26,7 @@ export type HairSettings = {
   cache_enabled: boolean; cache_max_gb: number; memory_reserve_gb: number
   torii_dir: string; qwen_dir: string; torii_url: string; torii_model: string; qwen_url: string; qwen_model: string
   torii_engine: 'llamacpp' | 'native'
+  native_input_cache_enabled: boolean; native_prefix_cache_enabled: boolean
 }
 export type HairRuntime = { settings: HairSettings; cache: {
   total_gb: number; available_gb: number; reserve_gb: number; budget_gb: number; retained_gb: number

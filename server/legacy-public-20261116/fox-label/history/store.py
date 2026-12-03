@@ -23,6 +23,7 @@ def ensure_schema(c):
       updated_at REAL NOT NULL);
     """)
     c.execute('CREATE INDEX IF NOT EXISTS idx_history_package ON history_checks(repo,package,source_sha256,status)')
+    c.execute("CREATE INDEX IF NOT EXISTS idx_history_pending_session ON history_checks(session_id) WHERE status='pending'")
     c.execute('CREATE INDEX IF NOT EXISTS idx_history_device_package ON history_checks(device_id,user_id,repo,package,source_sha256,updated_at)')
     if 'annotation_json' not in {r[1] for r in c.execute('PRAGMA table_info(history_checks)')}:
         c.execute("ALTER TABLE history_checks ADD COLUMN annotation_json TEXT NOT NULL DEFAULT '{}'")
@@ -152,10 +153,13 @@ def identity(c, dispatch, user, did, secret, check_id, session):
     current = managed.current(c, did)
     if (not account or account["status"] != "active" or device["status"] in ("blocked", "archived")
             or not check or check["device_id"] != did or check["user_id"] != user
-            or check["status"] in ("failed", "canceled")
             or check["session_id"] != session or not current or current["session_id"] != session or current["released"]
             or not isinstance(secret, str) or not secrets.compare_digest(dispatch.hash_secret(secret), current["secret_hash"])):
         raise dispatch.AuthError("历史检查身份或托管会话不匹配")
+    from scheduling.lifetime import SECONDS
+    if (check["status"] in ("failed", "canceled") or
+            check["status"] == "pending" and max(check["updated_at"], current["last_seen"]) <= time.time() - SECONDS):
+        raise ManagedError("历史核对已结束或失联过期，请重新发起核对", 409)
     return dict(check), device
 
 

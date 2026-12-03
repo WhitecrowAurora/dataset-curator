@@ -40,6 +40,9 @@ class HairReviewService:
 
     def configure(self, settings, persist=True):
         with self.settings_lock:
+            self.runtime.configure_native_caches(
+                input_cache_enabled=settings.native_input_cache_enabled,
+                prefix_cache_enabled=settings.native_prefix_cache_enabled)
             self.settings = settings
             MODELS.configure(settings.cache_enabled, settings.cache_max_gb, settings.memory_reserve_gb)
             if persist:

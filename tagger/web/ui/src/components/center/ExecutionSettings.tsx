@@ -9,10 +9,11 @@ import { ConcurrencyControl } from '../ui/ConcurrencyControl'
 import { LanguageModels } from './LanguageModels'
 
 export const DEFAULT_EXECUTION: CenterExecution = {
-  hosting_mode: 'passive', allow_remote_tag_batch: false, allow_remote_concurrency: false,
+  hosting_mode: 'passive', allow_remote_tag_batch: false, allow_remote_concurrency: false, follow_task_models: false,
   inference_source: 'local', tag_backend: 'wd-eva02',
   tag_device: 'auto', tag_precision: 'tf32', tag_batch: 0, nl_engine: 'llamacpp',
-  nl_model: '', nl_zh_model: '', nl_en_model: '', nl_zh_concurrency: 0, nl_en_concurrency: 0,
+  nl_model: '', input_cache_enabled: false, prefix_cache_enabled: false,
+  nl_zh_model: '', nl_en_model: '', nl_zh_concurrency: 0, nl_en_concurrency: 0,
   nl_device: 'auto', nl_precision: 'f16', served_name: 'tagger',
   concurrency: 0, max_model_len: 0, gpu_mem: 0, auto_download: true, auto_quantize: false,
   stop_service: true, resume_on_startup: false,
@@ -65,6 +66,8 @@ export function ExecutionSettings({ value, onChange, mode, disabled, token, onTo
   )
   return <>
     {error && <p className="text-xs text-lx-warning">模型清单读取失败：{error}</p>}
+    {!offline && value.inference_source === 'local' && <ToggleRow checked={!!value.follow_task_models}
+      onChange={(v) => put('follow_task_models', v)} disabled={disabled} label="本次租约跟随派单模型与精度" />}
     {mode !== 'tag' && <SettingRow label="NL 推理方式">
       <ChoiceGrid options={['local', 'existing'] as const} value={value.inference_source}
         onChange={(v) => put('inference_source', v)} disabled={disabled} size="sm"

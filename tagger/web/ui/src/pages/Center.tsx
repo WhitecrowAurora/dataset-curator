@@ -17,6 +17,7 @@ import { DEFAULT_EXECUTION, ExecutionSettings, ExecutionCredentials, ExecutionDo
 import { AdvancedSettings, FormSections } from '../components/ui/FormSections'
 import { ExecutionStatus } from '../components/center/ExecutionStatus'
 import { ExecutionMonitor } from '../components/center/ExecutionMonitor'
+import { NativeCacheControls } from '../components/center/NativeCacheControls'
 import { CenterOverview } from '../components/center/CenterOverview'
 import { LeasePanel } from '../components/center/LeasePanel'
 import { ConnectionNetwork, type ProxyMode } from '../components/center/ConnectionNetwork'
@@ -108,6 +109,7 @@ export function Center({ onLinked }: { onLinked?: () => void }) {
   const [downloadProxyUrl, setDownloadProxyUrl] = useState('')
   const [autoUpload, setAutoUpload] = useState(true)
   const [artistPolicy, setArtistPolicy] = useState<'force' | 'pause' | 'ignore'>('force')
+  const [ignoreArtistConflictsAndContinue, setIgnoreArtistConflictsAndContinue] = useState(true)
   const [autoStartOnConnect, setAutoStartOnConnect] = useState(true)
   const [guard, setGuard] = useState(true)
   const [guardPolicy, setGuardPolicy] = useState<Record<string, number>>({})
@@ -147,6 +149,7 @@ export function Center({ onLinked }: { onLinked?: () => void }) {
         setCdnProbe(s.config.cdn_probe ?? true)
         setAutoUpload(s.config.auto_upload ?? true)
         setArtistPolicy(s.config.artist_conflict_policy ?? (s.config.ignore_artist_conflicts ? 'ignore' : 'force'))
+        setIgnoreArtistConflictsAndContinue(s.config.ignore_artist_conflicts_and_continue ?? true)
         setAutoStartOnConnect(s.config.auto_start_on_connect ?? true)
         setGuard(s.config.guard ?? true)
         setGuardPolicy(s.config.guard_policy ?? {})
@@ -193,8 +196,15 @@ export function Center({ onLinked }: { onLinked?: () => void }) {
     }
   }
 
-  const running = Boolean(state?.runtime?.active || state?.runtime?.preparing || state?.running || state?.history?.running)
+  const stopping = Boolean(state?.runtime?.stopping)
+  const running = Boolean(state?.runtime?.active || state?.runtime?.preparing || stopping || state?.running || state?.history?.running)
   const releasing = Boolean(state?.release?.running)
+  const nativeCacheSupported = mode !== 'tag'
+    && execution.inference_source === 'local'
+    && execution.nl_engine === 'native'
+    && [execution.nl_model, execution.nl_zh_model, execution.nl_en_model].includes('torii-gate-0.5')
+  const resumablePartial = state?.delivery?.status === 'incomplete'
+    && state.delivery.error.startsWith('本地完整性复核未通过：')
   const ident = state?.identity ?? {}
   const serverNotice = seeded.current ? httpUrlError(server, '调度中心地址', { required: touched.has('server') }) : ''
   const idNotice = seeded.current && touched.has('userId') && !userId.trim() ? '请填写用户 ID，调度中心按这个 ID 记录产出。' : ''
@@ -221,6 +231,7 @@ export function Center({ onLinked }: { onLinked?: () => void }) {
     download_conns: Math.max(1, Math.min(16, Number(dlConns) || 4)),
     cdn_probe: cdnProbe, parts_pref: partsPref, auto_upload: autoUpload, auto_start_on_connect: autoStartOnConnect,
     artist_conflict_policy: artistPolicy,
+    ignore_artist_conflicts_and_continue: ignoreArtistConflictsAndContinue,
     proxy_mode: proxyMode, proxy_url: proxyUrl,
     download_proxy_mode: downloadProxyMode, download_proxy_url: downloadProxyUrl,
     guard, guard_policy: guard ? guardPolicy : {},
@@ -233,10 +244,19 @@ export function Center({ onLinked }: { onLinked?: () => void }) {
         icon={<CircleDot size={18} />}
         eyebrow="局域网协作"
         title="调度中心"
+        middle={<NativeCacheControls
+          inputCacheEnabled={execution.input_cache_enabled}
+          prefixCacheEnabled={execution.prefix_cache_enabled}
+          disabled={!nativeCacheSupported}
+          onApplied={(nextState, inputCacheEnabled, prefixCacheEnabled) => {
+            setState(nextState)
+            setExecution(current => ({ ...current, input_cache_enabled: inputCacheEnabled,
+              prefix_cache_enabled: prefixCacheEnabled }))
+          }} />}
         badges={
           <>{state?.client_version && <StatusChip tone="neutral">客户端 {state.client_version}</StatusChip>}
           {running ? (
-            <StatusChip tone="success">{state?.running ? `运行中 · ${fmtUptime(state?.uptime_s ?? 0)}`
+            <StatusChip tone="success">{stopping ? '正在停止并保存结果' : state?.running ? `运行中 · ${fmtUptime(state?.uptime_s ?? 0)}`
               : state?.runtime?.hosting_mode === 'passive' ? '托管中' : '准备中'}</StatusChip>
           ) : (
             <StatusChip tone="neutral">已停止</StatusChip>
@@ -256,7 +276,10 @@ export function Center({ onLinked }: { onLinked?: () => void }) {
         }
       />
 
-      <ExecutionMonitor state={state} unavailable={Boolean(pollError)} onOpenConnection={() => {
+      <ExecutionMonitor state={state} unavailable={Boolean(pollError)} onOpenLogs={() => {
+        setSection('records')
+        requestAnimationFrame(() => document.getElementById('center-logs')?.scrollIntoView({ block: 'start' }))
+      }} onOpenConnection={() => {
         setSection('connection')
         requestAnimationFrame(() => document.getElementById('center-connection-settings')?.scrollIntoView({ block: 'start' }))
       }} />
@@ -279,15 +302,15 @@ export function Center({ onLinked }: { onLinked?: () => void }) {
             <button
               type="button"
               className="lx-btn-danger inline-flex items-center"
-              disabled={Boolean(busy) || releasing}
+              disabled={Boolean(busy) || releasing || stopping}
               onClick={() => void act('stop', api.centerStop)}
             >
-              {busy === 'stop' ? (
+              {busy === 'stop' || stopping ? (
                 <Loader2 size={14} className="animate-spin" />
               ) : (
                 <Square size={13} />
               )}
-              <span className="ml-1.5">{state?.runtime?.hosting_mode === 'passive' ? '退出托管' : '停止'}</span>
+              <span className="ml-1.5">{stopping ? '正在停止' : state?.runtime?.hosting_mode === 'passive' ? '退出托管' : '停止'}</span>
             </button>
           ) : (
             <div className="flex gap-2">
@@ -310,7 +333,7 @@ export function Center({ onLinked }: { onLinked?: () => void }) {
               }
             >
               {busy === 'start' ? <Loader2 size={14} className="animate-spin" /> : <Play size={13} />}
-              <span className="ml-1.5">开始自动接单</span>
+              <span className="ml-1.5">{resumablePartial ? '继续未完成分片' : '开始自动接单'}</span>
             </button>
             </div>
           )
@@ -629,6 +652,13 @@ export function Center({ onLinked }: { onLinked?: () => void }) {
                 ariaLabel="画师冲突处理" size="sm" disabled={running || Boolean(busy)}
                 renderLabel={v => ({ force: '自动强制注入', pause: '弹窗确认', ignore: '保留原文' })[v]} />
             </SettingRow>
+            <ToggleRow
+              checked={ignoreArtistConflictsAndContinue}
+              onChange={setIgnoreArtistConflictsAndContinue}
+              disabled={running || Boolean(busy) || !autoUpload}
+              label="画师冲突自动保留原文并继续"
+              hint="自动回传开启时，无法安全分离的前缀会原样保留并提交中心核验，客户端继续处理；冲突图片会提示你后续核对。"
+            />
             <DownloadNetwork mode={downloadProxyMode} address={downloadProxyUrl} onMode={setDownloadProxyMode}
               onAddress={setDownloadProxyUrl} disabled={running} notice={downloadProxyNotice} />
             <AdvancedSettings title="高级：下载连接与 CDN 测速">

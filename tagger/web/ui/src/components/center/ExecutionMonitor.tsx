@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react'
-import { Activity, Cpu, Gauge, Images, Package } from 'lucide-react'
+import { Activity, Cpu, Gauge, Images, Package, Terminal } from 'lucide-react'
 import type { CenterState } from '../../lib/api'
 import { executionMode } from './executionMode'
 import { centerConnection } from './connectionStatus'
 import { ConnectionBanner } from './ConnectionBanner'
+import { ExecutionModel } from './ExecutionModel'
 import '../../styles/center-monitor.css'
 
 const number = (value?: number) => typeof value === 'number' && Number.isFinite(value)
@@ -44,9 +45,10 @@ function GpuReading({ gpu, stale }: { gpu: Gpu; stale: boolean }) {
   </div>
 }
 
-export function ExecutionMonitor({ state, unavailable = false, onOpenConnection }: {
-  state: CenterState | null; unavailable?: boolean; onOpenConnection?: () => void
+export function ExecutionMonitor({ state, unavailable = false, onOpenConnection, onOpenLogs }: {
+  state: CenterState | null; unavailable?: boolean; onOpenConnection?: () => void; onOpenLogs?: () => void
 }) {
+  const lines = (state?.log ?? []).slice(-2).flatMap(line => line.split(/\r?\n/)).filter(Boolean).slice(-2)
   const runtime = state?.runtime
   const p = state?.running ? state.progress : {}
   const delivery = state?.delivery
@@ -207,10 +209,11 @@ export function ExecutionMonitor({ state, unavailable = false, onOpenConnection 
           <span className={totals?.failed ? 'has-failures' : ''}>累计失败 <b>{number(totals?.failed)}</b></span>
         </div>
       </div>
-      <div className="center-monitor-cell" role="group" aria-label="GPU 与显存">
+      <div className="center-monitor-cell center-monitor-hardware" role="group" aria-label="GPU 与显存">
         <div className="center-monitor-label"><Cpu size={14} aria-hidden="true" />GPU 与显存{gpuStale && <span>采样待更新</span>}</div>
         {gpus.length ? gpus.map(gpu => <GpuReading key={gpu.device} gpu={gpu} stale={gpuStale} />)
           : <div className="center-monitor-empty"><Cpu size={24} strokeWidth={1.2} aria-hidden="true" /><span>暂无 GPU 数据</span><small>设备上报后显示负载与显存</small></div>}
+        <ExecutionModel state={state} unavailable={unavailable} />
       </div>
     </div>
     <footer className="center-monitor-footer">
@@ -218,7 +221,6 @@ export function ExecutionMonitor({ state, unavailable = false, onOpenConnection 
         <div><strong title={p.package ? `${p.repo ?? ''}/${p.package}` : undefined}>{p.package || '暂无执行分片'}</strong>
           <span>{workspace?.name || workspace?.ws_id || connection?.label || '尚未连接调度中心'}
             {p.package_index ? ` · 本轮第 ${p.package_index} 片` : ''}{phase ? ` · ${phase}` : ''}
-            {p.nl_model ? ` · 当前模型 ${p.nl_model}` : ''}
             {p.stage_total !== undefined ? ` ${number(p.stage_done)} / ${number(p.stage_total)}` : ''}</span>
         </div>
       </div>
@@ -226,6 +228,12 @@ export function ExecutionMonitor({ state, unavailable = false, onOpenConnection 
         {showNl && runtime?.resolved.concurrency !== undefined && <span>实际 NL 并发 <b>{runtime.resolved.concurrency}</b></span>}
         {showTag && runtime?.resolved.tag_batch !== undefined && <span>TAG 批大小 <b>{runtime.resolved.tag_batch}</b></span>}
       </div>
+      <button type="button" className="center-monitor-log" onClick={onOpenLogs}
+        aria-label="查看完整调度日志" title="查看完整调度日志">
+        <Terminal size={15} aria-hidden="true" />
+        <span>{lines.length ? lines.map((line, index) =>
+          <span key={index} title={line}>{line}</span>) : <span>等待运行日志</span>}</span>
+      </button>
     </footer>
     {prelockLease && <div className="center-monitor-prefetch" role="status">
       <div className="center-monitor-prefetch-task">

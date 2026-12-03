@@ -96,7 +96,11 @@ def linear(x, packed, out, rows, width, *, kind="Q6_K_REPACKED"):
                 or (kind in ("Q4_K_REPACKED", "Q5_K_REPACKED") and m in (4, 8))):
         from .q6_pipeline import linear as staged_linear
 
-        return staged_linear(x, packed, out, rows, width, kind=kind)
+        # The large vocabulary projection benefits from one 256-value staged
+        # K tile at the 4/6-slot decode shape.  Keep the existing 128-value
+        # tile for the transformer projections and larger batches.
+        block_k = 256 if kind == "Q6_K_REPACKED" and rows >= 65536 and m <= 6 else None
+        return staged_linear(x, packed, out, rows, width, block_k=block_k, kind=kind)
     if kind in ("Q4_K_REPACKED", "Q5_K_REPACKED", "Q8_0_REPACKED"):
         bk = 256 if ada else 64
     elif kind == "Q6_K_REPACKED":

@@ -25,9 +25,9 @@ export function CenterOverview({ state }: { state: CenterState | null }) {
   const activeLeases = leases.filter(l => l.kind === 'active').length
   const prefetchLeases = leases.filter(l => l.kind === 'prelock').length
   const issues: { label: string; message: string }[] = [
-    { label: '调度中心连接', message: connection?.error ?? '' },
+    { label: '调度中心连接', message: connection && ['error', 'unsupported', 'unavailable'].includes(connection.status)
+      ? connection.error || connection.label : '' },
     { label: '客户端运行', message: runtime.error || (runtime.status === 'failed' ? runtime.message : '') },
-    { label: '托管连接', message: managed?.error ?? '' },
     { label: '分片回传', message: state.delivery?.error ?? '' },
     { label: '客户端收尾', message: state.release?.error ?? '' },
     ...results.filter(r => r.error).map(r => ({ label: `指令 ${r.seq}`, message: r.error })),
@@ -70,6 +70,9 @@ export function CenterOverview({ state }: { state: CenterState | null }) {
           <h3 className="mb-3 text-[11px] font-semibold text-lx-secondary">连接信息</h3>
           <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-2 text-[11px] leading-relaxed text-lx-muted">
             <dt>中心地址</dt><dd className="m-0 break-all text-lx">{identity.server || '尚未配置'}</dd>
+            {state.transport && <><dt>当前线路</dt><dd className="m-0 break-all text-lx">
+              {state.transport.label} · {state.transport.url}
+            </dd></>}
             <dt>连接状态</dt><dd className="m-0 text-lx">{connection?.label || '未知'}</dd>
             {managed && <><dt>托管连接</dt><dd className="m-0 text-lx">{managed.connection?.label || connection?.label || '未知'}</dd></>}
             <dt>租约分布</dt><dd className="m-0 text-lx">执行 {activeLeases} · 预取 {prefetchLeases}</dd>
@@ -109,6 +112,9 @@ export function CenterOverview({ state }: { state: CenterState | null }) {
         </section>}
       </div>
     </details>
+    {state.transport?.notice && <div role="status" className="border-t border-lx-warning/30 bg-lx-warning-subtle px-4 py-3 text-xs text-lx-warning sm:px-5">
+      {state.transport.notice}
+    </div>}
     {issues.length > 0 && <div role="alert" className="border-t border-lx-danger/30 bg-lx-danger-subtle px-4 py-3.5 text-lx-danger sm:px-5">
       <div className="flex items-start gap-2.5">
         <AlertTriangle size={15} className="mt-0.5 shrink-0" aria-hidden="true" />

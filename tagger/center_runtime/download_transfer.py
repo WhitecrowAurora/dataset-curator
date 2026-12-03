@@ -70,9 +70,10 @@ def stream(url, part, hdr_file, resolve, total, state, log):
                 if state.stop.wait(0.1):
                     proc.terminate()
                     break
-                if part.exists() and total:
+                if part.exists():
                     size = part.stat().st_size
-                    state.done = min(99, int(size / total * 100))
+                    if total:
+                        state.done = min(99, int(size / total * 100))
                     _report_progress(state, size, total)
             rc = proc.wait()
             error = proc.stderr.read().decode(errors="replace")

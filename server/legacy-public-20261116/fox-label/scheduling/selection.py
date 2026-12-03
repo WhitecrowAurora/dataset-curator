@@ -50,6 +50,8 @@ def pick(c, dispatch, device, p=None, exclude=None, allow_tuning=False):
     from managed.store import current
     session = current(c, device['device_id'])
     configuration = json.loads(session['config']) if session else {}
+    from . import task_models
+    caps = json.loads(session['capabilities']) if session and not session['released'] else {}
     from nl_language.allocation import (compatible, estimate, external_package_model,
                                        package_ratio, package_seed, policy_models,
                                        required_models, required_policy)
@@ -77,6 +79,12 @@ def pick(c, dispatch, device, p=None, exclude=None, allow_tuning=False):
                                    row['target_user'], row['queued_device'], only_assigned=row['repo'] in assigned_repos)
         if 'nl' in mine:
             cfg = language_policies[row['repo']]
+            settings = (task_models.requested(
+                {'nl': assignments.get((*key, 'nl'), {})}, repository_configs.get(row['repo']), ['nl'])
+                if caps.get('follow_task_models') else {})
+            candidate_session = session
+            if settings:
+                candidate_session = {**dict(session), 'config': json.dumps({**configuration, **settings})}
             model_requirements = None
             external_nl_model = None
             if cfg['strategy'] == 'package' and required_policy(cfg):
@@ -88,8 +96,9 @@ def pick(c, dispatch, device, p=None, exclude=None, allow_tuning=False):
                 ratio = package_ratio(c, row, cfg['target_zh_ratio'], package_seed(row),
                                       stats=stats, count=count)
                 model_requirements = required_models(policy_models(cfg), ratio)
-                supported = compatible(c, device, session, row, cfg,
-                                       package_ratio_value=ratio)
+                supported = compatible(c, device, candidate_session, row, cfg,
+                                       package_ratio_value=ratio,
+                                       preferred_precision=settings.get('nl_precision'))
                 if supported:
                     external_nl_model = external_package_model(
                         device, dict(version=3, strategy='package', zh_ratio=ratio,
@@ -103,8 +112,9 @@ def pick(c, dispatch, device, p=None, exclude=None, allow_tuning=False):
                         stats = language_stats[row['repo']] = summary(c, row['repo'])
                     image_ratio = stats['next_zh_ratio']
                     model_requirements = required_models(policy_models(cfg), image_ratio)
-                supported = compatible(c, device, session, row, cfg,
-                                       image_ratio=image_ratio)
+                supported = compatible(c, device, candidate_session, row, cfg,
+                                       image_ratio=image_ratio,
+                                       preferred_precision=settings.get('nl_precision'))
             if not supported:
                 mine = [part for part in mine if part != 'nl']
         if not mine:
@@ -112,8 +122,14 @@ def pick(c, dispatch, device, p=None, exclude=None, allow_tuning=False):
         center_model = ('nl' in mine
                         and center_controls_model(language_policies[row['repo']], session,
                                                   model_requirements))
-        mine = [part for part in mine if not mismatch(assignments.get((*key, part), {}),
-                configuration, part, allowed_tuning, repository_configs.get(row['repo']),
+        targets = {part: assignments.get((*key, part), {}) for part in mine}
+        settings = (task_models.requested(targets, repository_configs.get(row['repo']), mine)
+                    if caps.get('follow_task_models') else {})
+        actual = task_models.effective(configuration, caps, settings, center_model)
+        if actual is None:
+            continue
+        mine = [part for part in mine if not mismatch(targets[part],
+                actual, part, allowed_tuning, repository_configs.get(row['repo']),
                 center_plan_controls_model=center_model,
                 external_nl_model=external_nl_model if part == 'nl' else None)]
         if not mine:
@@ -123,6 +139,11 @@ def pick(c, dispatch, device, p=None, exclude=None, allow_tuning=False):
             if not mine:
                 continue
         row["dispatch_parts"] = mine
+        if caps.get('follow_task_models'):
+            row["task_models"] = task_models.requested(
+                targets, repository_configs.get(row['repo']), mine)
+            if center_model:
+                row["task_models"].pop("nl_model", None)
         row["specified"] = specified
         candidates.append(row)
     if not candidates:
@@ -167,18 +188,26 @@ def valid_prelock(c, dispatch, device, lease, allow_tuning=False):
             if not supports_plan(device, session, plan):
                 return False
             external_nl_model = external_package_model(device, plan)
+            follows = bool(session and json.loads(session["capabilities"]).get("follow_task_models") is True)
+            task_settings = json.loads(lease["task_models"]) if lease.get("task_models") else {}
+            if follows and task_settings:
+                session = {**dict(session), "config": json.dumps(
+                    {**json.loads(session["config"]), **task_settings})}
             ratio = plan['zh_ratio']
             models = {language: model for language, model in plan['models'].items()
                       if ratio not in (0, 1) or language == ('zh' if ratio else 'en')}
             if external_nl_model is None:
                 from nl_language.allocation import models_ready, supports_models
                 if (not supports_models(session, models, version=plan['version'])
-                        or not models_ready(session, models, lease['repo'], lease['pkg'])):
+                        or not models_ready(session, models, lease['repo'], lease['pkg'],
+                                            task_settings.get('nl_precision'))):
                     return False
                 center_model = bool(plan.get('models'))
         elif required_policy(effective(c, lease['repo'], device['user_id'])):
             return False
     configuration = json.loads(session['config']) if session else {}
+    if session and json.loads(session["capabilities"]).get("follow_task_models") is True and lease.get("task_models"):
+        configuration.update(json.loads(lease["task_models"]))
     from managed.parallel import permissions
     tuning=permissions(json.loads(session['capabilities'])) if allow_tuning and session and not session['released'] else {}
     from .repository_settings import configurations

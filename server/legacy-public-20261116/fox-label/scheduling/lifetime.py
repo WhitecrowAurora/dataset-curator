@@ -38,9 +38,23 @@ def renew(c, device_id, now=None, lease_ids=None):
     c.execute(query, args)
 
 
+def expire_history(c, now):
+    checks = c.execute(
+        "SELECT h.check_id FROM history_checks h JOIN managed_sessions s USING(session_id)"
+        " WHERE h.status='pending' AND max(h.updated_at,s.last_seen)<=?",
+        (now - SECONDS,),
+    ).fetchall()
+    if checks:
+        updates = [(now, row["check_id"]) for row in checks]
+        c.executemany("UPDATE history_checks SET status='canceled',updated_at=? WHERE check_id=?", updates)
+        c.executemany("UPDATE managed_commands SET status='canceled',error='历史核对失联超时',updated_at=?"
+                      " WHERE id=? AND action='check' AND status IN ('queued','accepted')", updates)
+
+
 def expire(c, now=None):
     from .leases import refresh, release_targets
     now = time.time() if now is None else now
+    expire_history(c, now)
     rows = c.execute("SELECT * FROM leases WHERE status='open'"
                      " AND kind IN ('active','prelock') AND expires_at<=?", (now,)).fetchall()
     if not rows:

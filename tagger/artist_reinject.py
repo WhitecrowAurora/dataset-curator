@@ -37,9 +37,10 @@ def strip_prefix(body, names, *, force=False):
 
 def template_prefix(body):
     """只识别既有注入句式的完整画师段，不从普通正文猜作者。"""
+    # 名字内部可以含 @（如 {twitter@HM_Hmongt}）；按模板分隔符确定边界。
     patterns = (
-        r'^In the style of (?P<names>@[^@,，\n]+(?:, @[^@,，\n]+)*(?: and @[^@,，\n]+)?)(?:,\s*|，)',
-        r'^使用 (?P<names>@[^@、，\n]+(?:、@[^@、，\n]+)*)[ \t]*的风格(?:，|,[ \t]*|$)',
+        r'^In the style of (?P<names>@[^,，\r\n]+(?:, @[^,，\r\n]+)*)(?:,\s*|，)',
+        r'^使用 (?P<names>@[^、，\r\n]+?(?:、@[^、，\r\n]+?)*?)[ \t]*的风格(?:，|,[ \t]*|$)',
     )
     for pattern in patterns:
         match = re.match(pattern, body)

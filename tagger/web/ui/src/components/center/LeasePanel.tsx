@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Loader2 } from 'lucide-react'
 import type { CenterLease, CenterState } from '../../lib/api'
 import { SectionPanel, StatusChip } from '../ui/launcher'
+import { LeaseDownloadProgress } from './LeaseDownloadProgress'
 
 function duration(value: number) {
   const seconds = Math.max(0, Math.ceil(value))
@@ -53,6 +54,8 @@ export function LeasePanel({ state, busy, onRelease }: {
               {active ? '停止并释放' : '释放预取包'}
             </button>}
           </div>
+          {(active || lease.kind === 'prelock') && <LeaseDownloadProgress
+            transfer={state?.lease_downloads?.[lease.lease_id]} prelock={!active} />}
           {confirming && <div role="group" aria-label={`确认释放 ${lease.package}`} className="mt-2 rounded-lg border border-lx-danger/30 bg-lx-danger-subtle p-3">
             <p className="break-all text-xs text-lx-secondary">确认释放 {lease.repo}/{lease.package}？</p>
             <p className="mt-1 text-xs text-lx-muted">{active

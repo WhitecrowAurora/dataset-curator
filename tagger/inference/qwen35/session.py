@@ -4,7 +4,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
-from transformers import DynamicCache
 
 from ..qwen3vl.engine import CaptionResult
 from ..qwen3vl.sampling import BatchSampler, Sampling
@@ -52,9 +51,7 @@ class CaptionSession:
         inputs = {k: v.to(device=engine.device, dtype=engine.dtype if v.is_floating_point() else v.dtype)
                   for k, v in inputs.items()}
         positions = engine.model._prepare_position_ids_for_generation(inputs["input_ids"], inputs)
-        source = DynamicCache(config=engine.model.config)
-        output = engine.model(**inputs, position_ids=positions, past_key_values=source,
-                              use_cache=True, logits_to_keep=1)
+        source, output, _ = engine.prefill_batch(inputs, positions, histories, sizes)
         if self.cache is None:
             self.cache = SlotCache(engine.model.config, source, len(self.slots), engine.context_capacity, engine.device)
             self.decoder = Decoder(engine, self.cache, len(self.slots))

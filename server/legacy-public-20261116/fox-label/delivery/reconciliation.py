@@ -7,6 +7,7 @@ from pathlib import Path
 
 from verification.history import read_rows, reconcile
 from . import uploads, conflicts
+from .snapshot_rows import encode_rows
 
 
 def ensure_schema(c):
@@ -26,20 +27,32 @@ def ensure_schema(c):
     ensure_languages(c)
 
 
-def snapshot(c, repo, pkg, sha):
-    row = c.execute("SELECT * FROM package_artifacts WHERE repo=? AND pkg=? AND source_sha256=?",
+def snapshot(c, repo, pkg, sha, *, encoded=False):
+    row = c.execute("SELECT CAST(rows_json AS BLOB),report_json FROM package_artifacts WHERE repo=? AND pkg=? AND source_sha256=?",
                      (repo, pkg, sha)).fetchone()
     if not row:
-        return {"ok": True, "rows": [], "report": None, "source_sha256": sha}
-    rows = json.loads(row["rows_json"])
-    report = json.loads(row['report_json'])
-    digest = hashlib.sha256(row["rows_json"].encode()).hexdigest()
-    del row
-    return {"ok": True, "rows": rows, "report": report,
+        return {"ok": True, "rows": b"[]" if encoded else [], "report": None,
+                "source_sha256": sha, "append_contexts": [], "resolutions": []}
+    raw, report = row
+    if b'\x00' in raw[:2]:  # 旧 SQLite 库也可能使用 UTF-16 存储文本。
+        raw = raw.decode(c.execute("PRAGMA encoding").fetchone()[0]).encode('utf-8')
+    digest = hashlib.sha256(raw).hexdigest()
+    decisions = conflicts.records(c, repo, pkg, sha)
+    append_contexts = []
+    for conflict in decisions:
+        if (conflict['part'] != 'nl' or conflict['state'] != 'redone'
+                or conflict['actor'] != 'nl_token_quality'):
+            continue
+        variants = json.loads(conflict['variants_json'])
+        payload = conflicts.variant_value(variants[-1]) if variants else None
+        if isinstance(payload, dict) and isinstance(payload.get('caption'), str):
+            append_contexts.append({'image_id': conflict['image_id'], 'payload': payload})
+    return {"ok": True, "rows": raw if encoded else json.loads(raw), "report": json.loads(report),
             "source_sha256": sha, "sha256": digest,
+            "append_contexts": append_contexts,
             "resolutions": [{**{k: r[k] for k in ('image_id', 'part', 'state', 'updated_at')},
                               'value': json.loads(r['variants_json'])[r['chosen']] if r['state'] == 'resolved' else ''}
-                             for r in conflicts.records(c, repo, pkg, sha) if r['state'] != 'pending']}
+                             for r in decisions if r['state'] != 'pending']}
 
 
 def merge(c, repo, pkg, sha, expected, rows, submitted_at=None, *, artist_normalized=False, annotation=None, artist_policy='pause'):
@@ -53,7 +66,7 @@ def merge(c, repo, pkg, sha, expected, rows, submitted_at=None, *, artist_normal
         from annotation.maintenance import cached
         rows = cached(c, repo, pkg, sha, rows, annotation=annotation,
                       artist_policy=artist_policy, review_report=artist_review)
-    old = c.execute("SELECT * FROM package_artifacts WHERE repo=? AND pkg=? AND source_sha256=?",
+    old = c.execute("SELECT ids_sha256,rows_json,report_json FROM package_artifacts WHERE repo=? AND pkg=? AND source_sha256=?",
                     (repo, pkg, sha)).fetchone()
     old = dict(old) if old else None
     old_rows = json.loads(old.pop('rows_json')) if old else []
@@ -86,6 +99,10 @@ def merge(c, repo, pkg, sha, expected, rows, submitted_at=None, *, artist_normal
                         value = next((r.get(part) for r in old_rows if r['image_id'] == iid), '')
                         c.execute('INSERT OR IGNORE INTO artifact_conflicts VALUES(?,?,?,?,?,?,?,NULL,?,?)',
                                   (repo, pkg, sha, iid, part, json.dumps([value]), 'pending', '', time.time()))
+    # 大分片在计数及落盘前释放旧正文，只保留后续撤回完成状态所需的分项。
+    observed = {part for row in chain(old_rows, incoming) for part in ('tag', 'nl')
+                if row.get(part) or part in (row.get('outcomes') or {})}
+    del old_rows, incoming, rows, rejected
     evidence = conflicts.records(c, repo, pkg, sha)
     pending = [r for r in evidence if r['state'] == 'pending' and r['image_id'] in known]
     rejection = c.execute('SELECT rows_json FROM source_rejections WHERE repo=? AND pkg=? AND source_sha256=?', (repo, pkg, sha)).fetchone()
@@ -106,12 +123,11 @@ def merge(c, repo, pkg, sha, expected, rows, submitted_at=None, *, artist_normal
         current['artist_reinject'] = artist_review
     from .nl_tokens import apply as review_nl_tokens
     review_nl_tokens(c, repo, pkg, sha, normalized, current, evidence, previous.get('nl_token_stats'))
-    encoded = json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
     updated_at = time.time()
-    c.execute("INSERT INTO package_artifacts VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(repo,pkg,source_sha256)"
+    c.execute("INSERT INTO package_artifacts VALUES(?,?,?,?,?,CAST(? AS TEXT),?,?) ON CONFLICT(repo,pkg,source_sha256)"
               " DO UPDATE SET ids_sha256=excluded.ids_sha256,expected_json=excluded.expected_json,"
               " rows_json=excluded.rows_json,report_json=excluded.report_json,updated_at=excluded.updated_at",
-              (repo, pkg, sha, current["ids_sha256"], json.dumps(expected), encoded,
+              (repo, pkg, sha, current["ids_sha256"], json.dumps(expected), encode_rows(c, normalized),
                json.dumps(current, ensure_ascii=False), updated_at))
     from nl_language.statistics import pending_ids, replace_snapshot
     replace_snapshot(c, repo, pkg, sha, expected, normalized,
@@ -119,8 +135,6 @@ def merge(c, repo, pkg, sha, expected, rows, submitted_at=None, *, artist_normal
     # 补传冲突或管理员重做会撤回已完成侧；仅等待源清单不等于产物缺失。
     complete = current.get('provisional_complete_parts', current['complete_parts'])
     # 旧版允许仅申报完成而不上传正文；首次补传另一侧不能凭缺少快照撤回它。
-    observed = {part for row in chain(old_rows, incoming) for part in ('tag', 'nl')
-                if row.get(part) or part in (row.get('outcomes') or {})}
     observed.update(blocked)
     observed.update(r['part'] for r in evidence if r['image_id'] in known)
     changed = False
@@ -153,7 +167,7 @@ def accept(store, dispatch, c, lease, device, *, artist_policy='pause'):
     if not proof_file:
         raise ValueError("尚未回传逐图检查报告")
     proof = json.loads(uploads.local_file(store.delivery, proof_file).read_text(encoding="utf-8"))
-    rows = list(read_rows([uploads.local_file(store.delivery, r) for r in files if r['name'].endswith('.jsonl')]))
+    rows = read_rows([uploads.local_file(store.delivery, r) for r in files if r['name'].endswith('.jsonl')])
     result = accept_rows(dispatch, c, lease, proof, rows, artist_policy=artist_policy)
     if artist_policy != 'pause':
         store.event(c, 'artist_review', lease['repo'], lease['pkg'], device['user_id'],
@@ -167,27 +181,29 @@ def accept_rows(dispatch, c, lease, proof, rows, *, artist_policy='pause'):
     from scheduling.lifetime import expired
     if expired(lease):
         raise dispatch.LeaseError('租约已连续 48 小时未上报而过期，请重新领取后续做')
-    if not isinstance(proof, dict) or any(not isinstance(row, dict) for row in rows):
+    if not isinstance(proof, dict):
         raise ValueError('回传检查报告和产物记录必须是 JSON 对象')
-    if any(not isinstance(row.get('image_id'), str) or not row['image_id']
-           or not isinstance(row.get('outcomes') or {}, dict)
-           or not isinstance(row.get('excluded') or {}, dict) for row in rows):
-        raise ValueError('回传产物缺少有效 image_id 或逐项结果格式错误')
     pkg = dispatch._row(c, "SELECT * FROM packages WHERE repo=? AND id=?", (lease["repo"], lease["pkg"]))
     if not pkg or proof.get("source_sha256") != pkg["sha256"] or proof.get("source_bytes") != pkg["size"]:
         raise ValueError("回传源分片与租约不一致")
     expected = proof.get("expected_ids")
-    if not rows:
-        raise ValueError("尚未回传打标产物")
     from scheduling.leases import parts
     assigned = set(parts(lease))
     filtered = []
     for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError('回传检查报告和产物记录必须是 JSON 对象')
+        if (not isinstance(row.get('image_id'), str) or not row['image_id']
+                or not isinstance(row.get('outcomes') or {}, dict)
+                or not isinstance(row.get('excluded') or {}, dict)):
+            raise ValueError('回传产物缺少有效 image_id 或逐项结果格式错误')
         filtered.append({"image_id": row["image_id"], **{k: row.get(k, "") for k in assigned},
                          "outcomes": {k: v for k, v in (row.get("outcomes") or {}).items() if k in assigned},
                          **({"outcomes": {k: {"status": "excluded", "reason": row["excluded"].get("reason", "")}
                                          for k in assigned}} if row.get("excluded", {}).get("kind") in
                             ("excluded", "excused", "artist", "skipped") and row["excluded"].get("reason") else {})})
+    if not filtered:
+        raise ValueError("尚未回传打标产物")
     options = json.loads(lease.get('annotation_json') or '{}')
     if 'tag' not in assigned:
         options['artist_inject_tags'] = False

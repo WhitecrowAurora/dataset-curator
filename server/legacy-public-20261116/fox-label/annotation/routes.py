@@ -2,7 +2,7 @@
 import hashlib
 import json
 from . import store as settings
-from .tables import pin, prepare
+from .tables import load_table, pin, prepare, table_file
 
 
 def write(store, dispatch, body, actor):
@@ -49,7 +49,7 @@ def write(store, dispatch, body, actor):
         raise ValueError('请先保存并启用此仓库的画师表')
     if any(not row for row in identities.values()):
         raise ValueError('分片不存在')
-    tables = {p:prepare(store,repo,p,cfg) for p in packages}
+    files = {p: table_file(store, repo, p, cfg) for p in packages}
     from .maintenance import normalize
     from assignments.annotation import for_package
     from delivery.reconciliation import merge
@@ -77,7 +77,8 @@ def write(store, dispatch, body, actor):
                         continue
                     # 原正文选择与完成状态由既有核验维护，补注入不清除失败或冲突。
                     package=dict(c.execute('SELECT * FROM packages WHERE repo=? AND id=?',(repo,pkg)).fetchone())
-                    stats = normalize(c,repo,pkg,current[0],tables[pkg],for_package(c,package,['tag','nl']),force=force)
+                    stats = normalize(c, repo, pkg, current[0], load_table(files[pkg], repo, pkg, cfg),
+                                      for_package(c, package, ['tag', 'nl']), force=force)
                     if stats.get('changed'):
                         merge(c,repo,pkg,current[0],json.loads(item[0]),[],artist_normalized=True)
                     result['items'].append(dict(package=pkg,**stats))

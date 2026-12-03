@@ -130,6 +130,9 @@ def poll(store, dispatch, body):
                 return response
             if seq < old["last_seq"] or seq >= old["next_seq"]:
                 raise ManagedError("托管确认序号不正确", 409)
+            from scheduling.lifetime import SECONDS, expire_history
+            if old["last_seen"] <= now - SECONDS:
+                expire_history(c, now)
         else:
             if seq != 0:
                 raise ManagedError("新托管会话必须从序号 0 开始", 409)

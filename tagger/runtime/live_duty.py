@@ -10,7 +10,7 @@ class LiveDuty:
     def __init__(self, guard, config_path, feedback_path):
         self.guard = guard
         self.config_path = Path(config_path)
-        self.feedback_path = Path(feedback_path)
+        self.feedback_path = Path(feedback_path) if feedback_path is not None else None
         self.next_read = self.next_report = 0.
 
     def poll(self):
@@ -23,7 +23,7 @@ class LiveDuty:
         if value is not None and value != self.guard.requested_duty:
             self.guard.set_duty(value)
             self.next_report = 0.
-        if now >= self.next_report:
+        if self.feedback_path is not None and now >= self.next_report:
             self.next_report = now + 2.
             try:
                 write_json(self.feedback_path, {**self.guard.duty_state(), 'pid': os.getpid(), 'at': time.time()})

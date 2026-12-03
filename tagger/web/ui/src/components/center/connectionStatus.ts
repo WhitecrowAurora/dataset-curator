@@ -5,6 +5,11 @@ export function centerConnection(state: CenterState | null): CenterConnection | 
   if (state.connection) return state.connection
   if (state.runtime.active && state.runtime.managed?.connection) return state.runtime.managed.connection
   const managed = state.runtime.active ? state.runtime.managed : null
+  if (managed && ['error', 'unsupported', 'retrying'].includes(managed.status)) {
+    const label = managed.status === 'error' ? '连接或同步需要处理' : managed.status === 'unsupported' ? '等待服务端升级' : '正在重连'
+    return { status: managed.status, label, tone: managed.status === 'error' ? 'danger' : 'warning',
+      last_success_ago: null, waiting_seconds: 0, failures: 0, next_in: null, in_flight: false, error: managed.error }
+  }
   const online = managed ? managed.status === 'online' : state.board?.ok
   return { status: online ? 'online' : 'connecting', label: online ? '已连接中心' : state.identity.device_id ? '正在连接中心' : '未连接中心',
     tone: online ? 'success' : 'neutral', last_success_ago: null, waiting_seconds: 0, failures: 0,

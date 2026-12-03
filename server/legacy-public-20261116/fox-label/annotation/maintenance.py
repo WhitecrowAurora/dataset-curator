@@ -4,25 +4,29 @@ import time
 from .artist_reinject import rows, apply, id_of, payload, ArtistPrefixConflict
 from .review import require_review
 from .text import fit
+from delivery.snapshot_rows import encode_rows
 
 
-def normalize(c, repo, pkg, sha, table, options, *, force=True, review=False, ignored=None):
-    item = c.execute('SELECT * FROM package_artifacts WHERE repo=? AND pkg=? AND source_sha256=?', (repo,pkg,sha)).fetchone()
+def normalize(c, repo, pkg, sha, table, options, *, force=True, review=False, ignored=None, saved_tags=None):
+    item = c.execute('SELECT rows_json FROM package_artifacts WHERE repo=? AND pkg=? AND source_sha256=?', (repo,pkg,sha)).fetchone()
     if not item:
         return dict(changed_tag=0, changed_nl=0, matched=0, missing=0, variants=0)
     original = json.loads(item['rows_json'])
+    del item
     tags_by_id={r['image_id']:r.get('tag','') for r in original if r.get('tag')}
     issues = []
     converted, stats = rows(original, table, options, force=force, fit=fit,tags_by_id=tags_by_id,issues=issues,review=review)
     conflicts = [dict(r) for r in c.execute('SELECT * FROM artifact_conflicts WHERE repo=? AND pkg=? AND source_sha256=?', (repo,pkg,sha))]
     changes = []
-    tag_by_id = {r['image_id']: payload(r.get('tag')) for r in converted}
+    tag_by_id = {r['image_id']: r.get('tag') for r in converted} if conflicts else {}
+    if saved_tags is not None:
+        saved_tags.update((r['image_id'], r['tag']) for r in converted if r.get('tag'))
     # TAG 原本可能位于另一个逐侧行，NL 预算要使用补注入后的完整标签。
     for record in conflicts:
         part = record['part']
         if not options.get('artist_inject_tags' if part == 'tag' else 'artist_inject'):
             continue
-        tag = tag_by_id.get(record['image_id'])
+        tag = payload(tag_by_id.get(record['image_id']))
         tag = tag.get('tag', '') if isinstance(tag, dict) else tag or ''
         values, changed = [], 0
         for value in json.loads(record['variants_json']):
@@ -42,12 +46,15 @@ def normalize(c, repo, pkg, sha, table, options, *, force=True, review=False, ig
     else:
         ignored.extend(issues)
     stats['variants'] = len(changes)
-    stats['changed'] = converted != original or bool(changes)
-    if converted != original or changes:
-        c.execute('INSERT INTO artist_backups VALUES(?,?,?,?,?,?)',
-                  (repo,pkg,sha,time.time(),item['rows_json'],json.dumps(conflicts, ensure_ascii=False)))
-        c.execute('UPDATE package_artifacts SET rows_json=? WHERE repo=? AND pkg=? AND source_sha256=?',
-                  (json.dumps(converted,ensure_ascii=False,separators=(',',':')),repo,pkg,sha))
+    rows_changed = converted != original
+    del original
+    stats['changed'] = rows_changed or bool(changes)
+    if stats['changed']:
+        c.execute('INSERT INTO artist_backups SELECT repo,pkg,source_sha256,?,rows_json,?'
+                  ' FROM package_artifacts WHERE repo=? AND pkg=? AND source_sha256=?',
+                  (time.time(), json.dumps(conflicts, ensure_ascii=False), repo, pkg, sha))
+        c.execute('UPDATE package_artifacts SET rows_json=CAST(? AS TEXT) WHERE repo=? AND pkg=? AND source_sha256=?',
+                  (encode_rows(c, converted),repo,pkg,sha))
         for values,iid,part in changes:
             c.execute('UPDATE artifact_conflicts SET variants_json=? WHERE repo=? AND pkg=? AND source_sha256=? AND image_id=? AND part=?',
                       (values,repo,pkg,sha,iid,part))
@@ -77,9 +84,8 @@ def cached(c, repo, pkg, sha, incoming, *, annotation=None, artist_policy='pause
     options = annotation if annotation is not None else for_package(c, package, ['tag','nl'])
     issues = []
     force = artist_policy == 'force'
-    normalize(c,repo,pkg,sha,table,options,force=force,review=True,ignored=issues)
-    saved = c.execute('SELECT rows_json FROM package_artifacts WHERE repo=? AND pkg=? AND source_sha256=?',(repo,pkg,sha)).fetchone()
-    tags = {r['image_id']:r['tag'] for r in json.loads(saved[0]) if r.get('tag')} if saved else {}
+    tags = {}
+    normalize(c,repo,pkg,sha,table,options,force=force,review=True,ignored=issues,saved_tags=tags)
     incoming_tags={r['image_id']:r['tag'] for r in incoming if r.get('tag')}
     if options.get('artist_inject_tags'):
         incoming_tags = {iid: apply(tag, table['mapping'].get(id_of(iid), []), 'tag',

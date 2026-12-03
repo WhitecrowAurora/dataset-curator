@@ -41,7 +41,7 @@ secret 自 3.2 起**由本机自持**：本地没有就生成一把 `flw_...` �
 退出码
 ------
 0 正常（含"池子空了"与 --once 完成）   2 用法/配置错误
-3 认证失败（secret 冲突/被占用）        4 下载或校验失败
+3 认证失败（secret 冲突/被占用）        4 网络传输或校验失败
 5 租约不可继续使用（原因见服务端记录） 6 任务命令失败（fail 已申报）
 7 连续失败到上限已停手（需人工看一眼；长驻模式下 5/6 都不会退出，只有 7 会）
 130 登录或查询被中断（未完成，需重试）
@@ -80,7 +80,7 @@ from .center_runtime.identity import pending_path, read_for_login, saved_path, w
 from .center_runtime.download_segments import plan_path
 from .center_runtime.model_lifecycle import EXIT_RELOAD, recycle
 
-VERSION = "3.4.1"
+VERSION = "3.4.2"
 
 
 @lru_cache(maxsize=1)
@@ -230,7 +230,9 @@ def api(cfg: dict, path: str, body: dict, timeout: float = 15, retries: int = 2)
         payload.setdefault("secret", cfg["secret"])
     data = json.dumps(payload, ensure_ascii=False).encode()
     last: Exception | None = None
-    for attempt in range(retries + 1):
+    from .center_runtime.transport_routes import RetryAttempts
+    attempts = RetryAttempts(url, cfg, retries + 1)
+    for attempt in attempts:
         try:
             req = urllib.request.Request(url, data=data, method="POST",
                                          headers={"Content-Type": "application/json"})
@@ -241,13 +243,14 @@ def api(cfg: dict, path: str, body: dict, timeout: float = 15, retries: int = 2)
                 body_txt = e.read().decode(errors="replace")
             except (OSError, http.client.HTTPException):
                 body_txt = ''
+            response_body = _server_response_text(cfg, body_txt)
+            response_message = _server_response_text(cfg, _err(body_txt), limit=1000)
             if e.code == 401:
-                raise AuthError(_err(body_txt) or "secret 不匹配")
-            if e.code in (502, 503, 504) and attempt < retries:
-                last = ApiError(e.code, _err(body_txt) or f"HTTP {e.code}")
-                time.sleep(1.5 * (attempt + 1))
-                continue
-            err = ApiError(e.code, _err(body_txt) or f"HTTP {e.code}")
+                raise AuthError(response_message or "secret 不匹配", response_body=response_body)
+            redact_values = tuple(value for key in ("secret", "token", "api_key")
+                                  if isinstance((value := cfg.get(key)), str) and value)
+            err = ApiError(e.code, response_message or f"HTTP {e.code}",
+                           response_body=response_body, redact_values=redact_values)
             # 限流响应（SPEC-link §2.2）带 retry_after 秒数：客户端按它退避
             try:
                 detail = json.loads(body_txt)
@@ -256,31 +259,87 @@ def api(cfg: dict, path: str, body: dict, timeout: float = 15, retries: int = 2)
                     err.report = detail['report']
             except Exception:
                 err.retry_after = 0.0
+            if e.code in (408, 425, 429, 502, 503, 504, 520, 521, 522, 523, 524) and attempts.can_retry():
+                last = err
+                wait = (min(err.retry_after, 300.0)
+                        if e.code == 429 and math.isfinite(err.retry_after) and err.retry_after > 0
+                        else 1.5 * (attempt + 1))
+                time.sleep(wait)
+                continue
             raise err
         except (urllib.error.URLError, socket.timeout, ConnectionError,
                 http.client.HTTPException, json.JSONDecodeError) as e:
             last = e
-            if attempt < retries:
+            if attempts.can_retry():
                 time.sleep(1.5 * (attempt + 1))
     raise NetError(str(last))
 
 
 def _err(text: str) -> str:
     try:
-        return json.loads(text).get("error") or ""
+        body = json.loads(text)
     except Exception:
-        return text[:120]
+        return text[:1000]
+    if isinstance(body, dict):
+        for key in ("error", "detail", "message"):
+            value = body.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()[:1000]
+            if value is not None:
+                return json.dumps(value, ensure_ascii=False)[:1000]
+    return text[:1000]
+
+
+def _server_response_text(cfg: dict, body: str, *, limit: int = 2048) -> str:
+    text = " ".join(body.split())
+    for key in ("secret", "token", "api_key"):
+        value = cfg.get(key)
+        if isinstance(value, str) and value:
+            text = text.replace(value, "[已隐藏]")
+    if len(text) > limit:
+        return text[:limit] + "…（响应已截断）"
+    return text
+
+
+def _format_error_report(report: dict, *, limit: int = 4096, redact_values=()) -> str:
+    try:
+        text = json.dumps(report, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        text = str(report)
+    for value in redact_values:
+        text = text.replace(value, "[已隐藏]")
+    return text if len(text) <= limit else text[:limit] + "…（报告已截断）"
 
 
 class ApiError(Exception):
-    def __init__(self, code: int, msg: str):
+    def __init__(self, code: int, msg: str, *, response_body: str = "", redact_values=()):
         super().__init__(f"{code}: {msg}")
         self.code, self.msg = code, msg
+        self.response_body = response_body
+        self.redact_values = redact_values
+        self.report: dict = {}
         self.retry_after = 0.0        # 429 时由 api() 填（服务端建议退避秒数）
+
+    def __str__(self) -> str:
+        message = super().__str__()
+        if self.report:
+            return (f"{message}；服务器报告："
+                    f"{_format_error_report(self.report, redact_values=self.redact_values)}")
+        if self.response_body and self.response_body != self.msg:
+            return f"{message}；服务器响应：{self.response_body}"
+        return message
 
 
 class AuthError(Exception):
-    pass
+    def __init__(self, message: str, *, response_body: str = ""):
+        super().__init__(message)
+        self.response_body = response_body
+
+    def __str__(self) -> str:
+        message = super().__str__()
+        if self.response_body and self.response_body != message:
+            return f"{message}；服务器响应：{self.response_body}"
+        return message
 
 
 # ------------------------------------------------------------------ 硬件上报
@@ -960,8 +1019,8 @@ class Prefetcher(threading.Thread):
         from .center_runtime.liveness import Liveness
         live = Liveness(self.cfg, [self.lease], self.state, api)
         live.start()
-        self._write_status("downloading")
         self.state.update_download_progress(0, int(self.lease.get("size") or 0), force=True)
+        self._write_status("downloading")
         log(f"预取下一片 {pkg}（趁当前这片跑活时下好，下一轮直接开工）")
         try:
             path = download(self.lease, self.out_dir, self.state, self.cfg)
@@ -1027,6 +1086,7 @@ class RunState:
         self.total = 0
         self.detail = {}
         self.lock = threading.Lock()
+        self.progress_changed = threading.Event()
         self.download_progress_path: Path | None = None
         self._download_progress_at = 0.0
 
@@ -1036,12 +1096,16 @@ class RunState:
 
     def update_progress(self, data):
         with self.lock:
+            previous_stage = (self.phase, self.detail.get("nl_language"), self.detail.get("nl_model"))
             self.done = int(data.get("done") or 0)
             self.total = int(data.get("total") or 0)
             self.phase = data.get("phase") or self.phase
             self.detail = data
+            current_stage = (self.phase, self.detail.get("nl_language"), self.detail.get("nl_model"))
+            if current_stage != previous_stage:
+                self.progress_changed.set()
 
-    def update_download_progress(self, done: int, total: int, *, force=False):
+    def update_download_progress(self, done: int, total: int, *, force=False, ready=False):
         now = time.time()
         with self.lock:
             if not force and now - self._download_progress_at < 1:
@@ -1052,6 +1116,8 @@ class RunState:
                 return
             payload = {"done_bytes": max(0, int(done)), "total_bytes": max(0, int(total)),
                        "updated_at": now}
+            if ready:
+                payload["ready"] = True
             try:
                 from .storage.atomic import write_json
                 write_json(path, payload)
@@ -1345,7 +1411,7 @@ def declare_finish(cfg: dict, lease_id: str, ok: bool, reason: str,
                 log(f"[warn] finish 响应含 rejected={rejected}（兼容分支，未触发）")
             return res
         except (ApiError, NetError, urllib.error.URLError, socket.timeout, ConnectionError) as e:
-            if isinstance(e, ApiError) and e.code not in (408, 429) and not 500 <= e.code < 600:
+            if isinstance(e, ApiError) and e.code not in (408, 425, 429) and not 500 <= e.code < 600:
                 raise
             tries += 1
             wait = min(wait * 2 if wait else first_wait, FINISH_RETRY_MAX)
@@ -1549,7 +1615,7 @@ def do_one(cfg: dict, lease: dict, args, state: RunState,
                 return (False, detail, classify_fail(detail),
                         {**_dl_stats(lease), "retries": dl_retries})
             downloaded = shard.stat().st_size if shard.is_file() else int(lease.get("size") or 0)
-            state.update_download_progress(downloaded, int(lease.get("size") or downloaded), force=True)
+            state.update_download_progress(downloaded, int(lease.get("size") or downloaded), force=True, ready=True)
             # 本片已落地、命令还没起：正是开预取的时机（不与本片的下载抢带宽）。
             metrics.update(_dl_stats(lease))
             pre = start_prefetch(ahead, Path(args.out) if args.out else Path.cwd() / 'fox-work', cfg, args)
@@ -1581,17 +1647,20 @@ def do_one(cfg: dict, lease: dict, args, state: RunState,
                 state.update_progress(language_progress.snapshot(part, language))
         rc = process()
         attempt = 0
-        while rc != 0 and attempt < retries:
+        while rc != 0 and attempt < retries and not state.stop.is_set():
             attempt += 1
             task_retries = attempt
             nap = 3 * attempt
             log(f"[retry] 任务命令失败（退出码 {rc}），{nap}s 后重试（{attempt}/{retries}）")
-            time.sleep(nap)
+            if state.stop.wait(nap):
+                break
             rc = process()
         metrics["task_s"] = round(time.time() - t_task, 1)
         metrics["retries"] = dl_retries + task_retries
         if state.total:
             metrics["images"] = state.total
+        if state.stop.is_set():
+            return False, "租约已停止，本地产物保留", "", metrics
         if rc != 0:
             detail = f"任务命令失败（退出码 {rc}）"
             return False, detail, classify_fail(detail), metrics
@@ -1772,8 +1841,12 @@ def _claim(cfg: dict) -> list[dict]:
         die(EXIT_AUTH, f"认证失败：{e}\n"
                        f"    secret 以本机为准；若这个 user_id 被别的机器占着，"
                        f"请管理员执行 server.py forget --user {cfg['user_id']} 后重试")
-    except (ApiError, NetError) as e:
-        die(EXIT_USAGE, f"握手失败：{e}")
+    except NetError as e:
+        die(EXIT_DOWNLOAD, f"领片连接中断：{e}")
+    except ApiError as e:
+        if e.code in (408, 425, 429, 500, 502, 503, 504):
+            die(EXIT_DOWNLOAD, f"领片服务暂时不可用：{e}")
+        die(EXIT_AUTH if e.code == 403 else EXIT_USAGE, f"握手失败：{e}")
     issued = hs.get("secret")
     if issued and not had_secret:
         cfg["secret"] = issued                 # 本机原本没有，收下服务端签发的
@@ -1785,6 +1858,44 @@ def _claim(cfg: dict) -> list[dict]:
     if hs.get("upgrade_message"):
         log(hs["upgrade_message"])
     return hs.get("leases") or []
+
+
+def _wait_for_leases(cfg, args, last_work, drain, ping_supported):
+    deadline = last_work + args.idle_timeout if args.idle_timeout else None
+    pinger = IdlePinger(cfg) if ping_supported else None
+    if pinger:
+        pinger.start()
+    try:
+        while True:
+            remaining = deadline - time.time() if deadline is not None else WAIT_POLL
+            if remaining <= 0:
+                log(f"已经 {args.idle_timeout:.0f}s 没有派工，收工")
+                return [], ping_supported
+            nap = min(WAIT_POLL, remaining)
+            log(f"{nap:.0f}s 后再看（Ctrl-C 结束）")
+            while nap > 0:
+                if drain and Path(drain).exists():
+                    return [], ping_supported
+                if pinger and pinger.stop.is_set():
+                    pinger.join()
+                    if pinger.auth_error is not None:
+                        die(EXIT_AUTH, f"认证失效：{pinger.auth_error}")
+                    pinger = None
+                    ping_supported = False
+                step = min(1.0, nap)
+                time.sleep(step)
+                nap -= step
+            if drain and Path(drain).exists():
+                return [], ping_supported
+            if pinger and pinger.auth_error is not None:
+                die(EXIT_AUTH, f"认证失效：{pinger.auth_error}")
+            leases = _claim(cfg)
+            if leases:
+                return leases, ping_supported and not (pinger and pinger.stop.is_set())
+    finally:
+        if pinger:
+            pinger.stop.set()
+            pinger.join()
 
 
 def cmd_run(args) -> int:
@@ -1815,6 +1926,7 @@ def cmd_run(args) -> int:
     # 让 _run_loop 能就地加，不用改它的返回值（那里已经有 6 种退出路径）。
     done = {"n": 0}
     last_work = time.time()
+    ping_supported = True
     # 连续失败计数：只在"任务/下载失败(6)"上累加，成功一次就清零。到上限才停手。
     consec_fail = 0
     max_fails = max(1, int(getattr(args, "max_fails", MAX_CONSEC_FAILS) or MAX_CONSEC_FAILS))
@@ -1829,33 +1941,9 @@ def cmd_run(args) -> int:
             log("服务端暂无派工（池子空了或配额已满）")
             if not args.wait:
                 return EXIT_OK
-            if args.idle_timeout and time.time() - last_work >= args.idle_timeout:
-                log(f"已经 {args.idle_timeout:.0f}s 没有派工，收工")
+            leases, ping_supported = _wait_for_leases(cfg, args, last_work, drain, ping_supported)
+            if not leases:
                 return EXIT_OK
-            # 长驻等待：不退出，隔一会儿再问。这一轮手上没租约，所以发
-            # 60s idle ping 供面板三态展示（失败退避；旧服务端 404 静默停发）。
-            # 申报制下它只是"我在，空闲"的展示信号，不承载任何续约语义。
-            pinger = IdlePinger(cfg)
-            pinger.start()
-            nap = WAIT_POLL
-            if args.idle_timeout:
-                # 别睡过头：--idle-timeout 比轮询间隔短的时候要能准时收工
-                nap = max(1.0, min(WAIT_POLL,
-                                   args.idle_timeout - (time.time() - last_work)))
-            log(f"{nap:.0f}s 后再看（Ctrl-C 结束）")
-            while nap > 0 and not pinger.stop.is_set():
-                if drain and Path(drain).exists():
-                    pinger.stop.set()
-                    break
-                step = min(1.0, nap)
-                time.sleep(step)
-                nap -= step
-            if pinger.stop.is_set():
-                pinger.join(timeout=5)
-                if pinger.auth_error is not None:
-                    die(EXIT_AUTH, f"认证失效：{pinger.auth_error}")
-                # 404（旧服务端）静默降级：之后不再发 ping，主循环照常继续
-            continue
 
         log("派工：" + "、".join(f"{l['kind']}:{l['package']}" for l in leases))
         held: list[dict] = list(leases)
@@ -1962,7 +2050,8 @@ def _run_loop(cfg: dict, args, out_dir: Path,
                     raise
                 from .center_runtime.delivery_state import failed
                 permanent = failed(actual_out, active, exc)
-                log(f"[X] 分片准备失败：{exc}；本地产物保留" + ('，已停止自动重试' if permanent else '，稍后自动重试'))
+                log(f"[X] 分片准备失败：{exc.diagnostic()}；本地产物保留"
+                    + ('，已停止自动重试' if permanent else '，稍后自动重试'))
                 return (EXIT_AUTH if exc.code in (401, 403) else EXIT_LEASE if exc.code == 409 else EXIT_USAGE) if permanent else EXIT_DOWNLOAD
 
             if state.stop.is_set():
@@ -2032,14 +2121,14 @@ def _run_loop(cfg: dict, args, out_dir: Path,
                             ok, detail, fail_kind = False, incomplete, "incomplete"
                     except Exception as e:
                         # 不关闭 active；重启后续接并补传，预锁仍由外层归还。
+                        from .blob_client import BlobClientError
                         from .center_runtime.delivery_state import failed
                         rejected = failed(actual_out, active, e)
+                        diagnostic = e.diagnostic() if isinstance(e, BlobClientError) else f"{type(e).__name__}: {e}"
                         if rejected:
-                            log(f"[X] 中心拒绝本次回传：{e}；已停止自动重试，本地产物保留")
-                            if e.report:
-                                log('[验收明细] ' + json.dumps(e.report, ensure_ascii=False))
+                            log(f"[X] 中心拒绝本次回传：{diagnostic}；已停止自动重试，本地产物保留")
                             return EXIT_AUTH if e.code in (401, 403) else EXIT_LEASE if e.code == 409 else EXIT_USAGE
-                        log(f"[X] 自动回传失败：{e}；产物与当前租约保留，重新开始可补传")
+                        log(f"[X] 自动回传失败：{diagnostic}；产物与当前租约保留，重新开始可补传")
                         return EXIT_DOWNLOAD
                 live.begin_finish()
                 res = declare_finish(cfg, active["lease_id"], ok, detail,
@@ -2056,9 +2145,11 @@ def _run_loop(cfg: dict, args, out_dir: Path,
                 if getattr(args, 'auto_upload', False):
                     from .blob_client import BlobClientError
                     from .center_runtime.delivery_state import failed
-                    failed(actual_out, active, BlobClientError(e.msg, code=e.code))
+                    failed(actual_out, active, BlobClientError(
+                        f"HTTP {e.code}: {e.msg}", code=e.code, report=e.report,
+                        redact_values=e.redact_values))
                 if e.code == 409:
-                    log(f"[X] {e.msg}；停止本次申报，产物保留在本地，请核对中心租约状态后续做")
+                    log(f"[X] {e}；停止本次申报，产物保留在本地，请核对中心租约状态后续做")
                     return EXIT_LEASE
                 die(EXIT_USAGE, f"申报失败：{e}")
         # declare_finish 内部已把网络故障重试到成功；到这里申报一定已落账。
@@ -2104,7 +2195,7 @@ def _run_loop(cfg: dict, args, out_dir: Path,
             return EXIT_OK
         leases = res.get("leases") or []
         if recycle(leases, held):
-            log('当前分片已结束，保留下一片租约，卸载模型后继续')
+            log('当前分片已结束，保留下一片租约，准备续接')
             return EXIT_RELOAD
         if leases:
             log("新派工：" + "、".join(f"{l['kind']}:{l['package']}" for l in leases))

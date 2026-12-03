@@ -84,6 +84,8 @@ from .storage.archives import IndexedTarFile
 from .tag_categories import group_tags, render_groups
 from .text_encoding.settings import (CAPTION_MIN_TOKENS as _CAPTION_MIN_TOKENS,
                                      CAPTION_TARGET_TOKENS as _CAPTION_TARGET_TOKENS,
+                                     SHARD_CAPTION_APPEND_MIN_TOKENS as _SHARD_APPEND_MIN_TOKENS,
+                                     SHARD_CAPTION_APPEND_TARGET_TOKENS as _SHARD_APPEND_TARGET_TOKENS,
                                      SHARD_CAPTION_MIN_TOKENS as _SHARD_CAPTION_MIN_TOKENS,
                                      SHARD_SHORT_CAPTION_RATIO as _SHARD_SHORT_CAPTION_RATIO)
 
@@ -469,6 +471,78 @@ def caption_training_tokens(payload: dict | None) -> int | None:
         return int(training_text["tokens"])
     except (KeyError, TypeError, ValueError):
         return None
+
+
+def _caption_refinement_base(payload: dict) -> str:
+    caption = payload.get("caption")
+    if not isinstance(caption, str):
+        return ""
+    if payload.get("artist_injected") in ("template", "bare"):
+        from .artist_reinject import strip_prefix
+
+        artists = payload.get("artists") or ([payload.get("artist")] if payload.get("artist") else [])
+        caption = strip_prefix(caption, artists)
+    return caption.strip()
+
+
+def _append_caption(existing: str, addition: str) -> str:
+    existing = existing.strip()
+    addition = addition.strip()
+    if existing and addition.startswith(existing):
+        addition = addition[len(existing):].lstrip(" \t\r\n,，。.!?;；")
+    elif existing and existing in addition:
+        addition = addition.replace(existing, " ", 1).strip()
+    if not addition:
+        return existing
+    return f"{existing}\n{addition}" if existing else addition
+
+
+def _shard_append_rules(existing: str, current_tokens: int, *, zh: bool) -> str:
+    current_bucket = min(
+        max(0, current_tokens) // 20 * 20,
+        _SHARD_APPEND_MIN_TOKENS - 80,
+    )
+    added_target = _SHARD_APPEND_MIN_TOKENS - current_bucket
+    if zh:
+        return (
+            "\n\n<分片描述追加模式> 下面是这张图已经有的描述和它的训练 token 数。"
+            "本次只生成补充段，最终描述会与已有内容合并。"
+            "不要重新生成一整段约 200 token 的完整描述。"
+            "仔细观察图片，只写能由画面直接支持的新句子。"
+            "不得重写、复述或输出已有描述，不要加标题、解释或列表。"
+            "只把新增内容放在本次 NL 输出块中，保留上方约定的输出格式。"
+            f"当前描述 {current_tokens} token，新增内容约 {added_target} token，"
+            f"合并后的最终描述至少 {_SHARD_APPEND_MIN_TOKENS} token，最好接近 "
+            f"{_SHARD_APPEND_TARGET_TOKENS} token。只补充有充分图像证据的细节，"
+            "不确定时不要猜测或重复凑长度。\n<已有描述>\n"
+            f"{existing}\n</已有描述>"
+        )
+    return (
+        "\n\n<SHARD CAPTION APPEND MODE> Generate only a supplement to the existing "
+        "caption. It will be merged with the existing text to make the final caption. "
+        "Do not generate a standalone 200-token caption. Re-examine "
+        "the image and add only new, "
+        "distinct sentences supported by visible evidence. Do not rewrite, "
+        "repeat, or return any of the existing caption. Do not add a heading, "
+        "explanation, or list. Put only the new content in the NL output block and "
+        "keep the output format specified above. The existing caption is "
+        f"{current_tokens} training tokens. Add about {added_target} tokens so the "
+        f"merged caption is at least {_SHARD_APPEND_MIN_TOKENS} tokens and ideally "
+        f"near {_SHARD_APPEND_TARGET_TOKENS}. Include only details supported by "
+        "the image and do not guess or pad with repetition.\n<EXISTING CAPTION>\n"
+        f"{existing}\n</EXISTING CAPTION>"
+    )
+
+
+def _without_caption_length_targets(prompt: str, *, zh: bool) -> str:
+    from .text_encoding.settings import length_instruction
+
+    size_rule_prefix = "- 一段连续的中文散文" if zh else "- One paragraph of "
+    full_caption_target = length_instruction(zh=zh)
+    return "\n".join(
+        line for line in prompt.splitlines()
+        if not line.startswith(size_rule_prefix) and line != full_caption_target
+    )
 
 
 def _update_caption_totals(stats: "ClientStats", tokens: int, baseline: int | None = None) -> None:
@@ -1158,6 +1232,7 @@ class TaggerClient:
                                       and prov_base.get("engine") == "native" and is_loopback_url(self.base_url))
         self._local_inference = not self.provider and is_loopback_url(self.base_url)
         self.detail_retry_ids: set[str] = set()
+        self.detail_retry_context: dict[str, dict[str, object]] = {}
         self.artist_rule = artist_rule
         # 画师对照表：配置里给了路径就优先查表，查不到再退回目录名。
         # 表是"danbooru 原始 artist tag"，目录名是人工整理的，两边都可能有缺。
@@ -2030,8 +2105,17 @@ class TaggerClient:
         context = self._inference_context(task)
         if task.image_id in self.detail_retry_ids:
             names, prompt, placeholders = context
-            detail_rules = (_SHARD_DETAIL_RULES_ZH if self._wants_zh(task)
-                            else _SHARD_DETAIL_RULES_EN)
+            retry_context = self.detail_retry_context.get(task.image_id)
+            if retry_context:
+                zh = self._wants_zh(task)
+                if not (self._prompt_zh_is_custom if zh else self._prompt_is_custom):
+                    prompt = _without_caption_length_targets(prompt, zh=zh)
+                detail_rules = _shard_append_rules(
+                    str(retry_context["caption"]), int(retry_context["tokens"]),
+                    zh=zh)
+            else:
+                detail_rules = (_SHARD_DETAIL_RULES_ZH if self._wants_zh(task)
+                                else _SHARD_DETAIL_RULES_EN)
             context = names, prompt + detail_rules, placeholders
         if (self.cache is not None and data is not None
                 and task.image_id not in self.detail_retry_ids):
@@ -2163,10 +2247,18 @@ class TaggerClient:
         # 占位符映射与 prompt 一起定死：重试重新编号会让回填串到别人身上。
         artist_names, task_prompt, artist_placeholders = (
             context or self._inference_context(task))
+        refinement = self.detail_retry_context.get(task.image_id)
         force_caption = (self.artist_rule.force_inject and self.artist_rule.inject_caption
                          and artist_names and self._artist_names(task)[1] == "table")
         # 截断重打用的备用指令（没配 dense_retry_rules 时为 None）。
         dense_prompt = self._dense_prompt_for_task(task)
+        if refinement and dense_prompt:
+            zh = self._wants_zh(task)
+            if not (self._prompt_zh_is_custom if zh else self._prompt_is_custom):
+                dense_prompt = _without_caption_length_targets(dense_prompt, zh=zh)
+            dense_prompt += _shard_append_rules(
+                str(refinement["caption"]), int(refinement["tokens"]),
+                zh=zh)
         prompt_swapped = 0
         detail_swapped = int(task.image_id in self.detail_retry_ids)
         # 拒答重打用的强制输出指令，**懒生成**：绝大多数图根本不会拒答，
@@ -2215,6 +2307,8 @@ class TaggerClient:
             prompt_total += p_tok
             with self.stage.track("parse"):
                 tags, caption = parse_output(text, self.output.mode)
+            if want_nl and refinement:
+                caption = _append_caption(str(refinement["caption"]), caption)
 
             # 画师占位符：prompt 已保护过，模型的原始输出里若还能搜到真名，
             # 说明保护漏了名字、或模型自己编了名字。引号中的签名/水印按图内
@@ -2351,7 +2445,9 @@ class TaggerClient:
                 tags=[(t, 1.0) for t in head],
                 caption_dense=caption,
                 tag_line=", ".join(head),
-                qc=QC(caption_chars=len(caption), nl_tokens=tokens),
+                qc=QC(caption_chars=len(caption), nl_tokens=(
+                    _caption_tokenizer().caption_count(caption)
+                    if refinement and want_nl else tokens)),
             )
             with self.stage.track("gate"):
                 # CLIP 打分要的是图本身。解码失败就当没有图（跳过 L2），
@@ -2892,9 +2988,12 @@ def run_batch(
     training_tags=None,
     count_total: bool = True,
     refinement_baselines: dict[str, int] | None = None,
-    caption_observations: dict[str, tuple[int, TaskRow]] | None = None,
+    refinement_captions: dict[str, str] | None = None,
+    append_contexts: dict[str, dict[str, object]] | None = None,
+    caption_observations: dict[str, tuple[int, TaskRow, str]] | None = None,
     caption_selected_ids: set[str] | None = None,
     refinement_ids: set[str] | None = None,
+    native_probe=None,
 ) -> ClientStats:
     """跑完一批。单写者：文件只在主线程写，worker 只算。
 
@@ -3096,9 +3195,10 @@ def run_batch(
             emit("refinement_kept", task, outcome)
             return False
 
-        if refinement_baselines is not None:
+        append_redo = append_contexts is not None and task.image_id in append_contexts
+        if refinement_baselines is not None or append_redo:
             candidate_tokens = caption_training_tokens(outcome.nl) if outcome.ok else None
-            if not outcome.ok or candidate_tokens is None or candidate_tokens < _SHARD_CAPTION_MIN_TOKENS:
+            if not outcome.ok or candidate_tokens is None or candidate_tokens < _SHARD_APPEND_MIN_TOKENS:
                 return keep_previous_refinement()
 
         if not outcome.ok:
@@ -3247,7 +3347,10 @@ def run_batch(
                     if outcome.tag is not None:
                         from dataclasses import replace
                         observed_task = replace(task, training_tags=tuple(outcome.tag.get("tags") or ()))
-                    caption_observations[task.image_id] = (token_count, observed_task)
+                    caption = outcome.nl.get("caption")
+                    if isinstance(caption, str):
+                        caption_observations[task.image_id] = (
+                            token_count, observed_task, _caption_refinement_base(outcome.nl))
         # token 已在上面对所有结果统一累加过；这里只负责把连续失败计数清零。
         fatal_streak[0] = 0
         if outcome.cached:
@@ -3454,7 +3557,9 @@ def run_batch(
     refinement_views = {}
 
     def process(slot, task, data, parts):
-        if refinement_ids is not None and task.image_id in refinement_ids:
+        is_refinement = refinement_ids is not None and task.image_id in refinement_ids
+        append_context = (append_contexts or {}).get(task.image_id)
+        if is_refinement or append_context is not None:
             view = refinement_views.get(slot)
             if view is None:
                 from .inference.parts_resume import _view
@@ -3465,6 +3570,14 @@ def run_batch(
             task_view = replace(task, training_tags=tuple(task.training_tags or ()))
             request_view = copy(view)
             request_view.detail_retry_ids = {task.image_id}
+            caption = ((refinement_captions or {}).get(task.image_id)
+                       if is_refinement else append_context['caption'])
+            if caption is not None:
+                request_view.detail_retry_context = {task.image_id: {
+                    "caption": caption,
+                    "tokens": ((refinement_baselines or {}).get(task.image_id, 0)
+                               if is_refinement else append_context['tokens']),
+                }}
             request_view.on_part = None
             return request_view.process(task_view, data, reader)
         if isinstance(completed_parts, CompletedParts):
@@ -3545,6 +3658,7 @@ def run_batch(
             from collections import deque
             retries = deque()
             pending: dict[Future, tuple] = {}
+            admitted = {}
             it = pending_items()
             exhausted = False
 
@@ -3570,13 +3684,20 @@ def run_batch(
                 # 只补回刚空出的槽，保证快卡不会把请求堆到仍在忙的慢卡。
                 fut = pool.submit(process, slot, task, data, parts)
                 pending[fut] = task, data, parts, round_no, slot
+                if native_probe:
+                    admitted[fut] = native_probe.target
                 return True
 
-            def settle(done) -> list[int]:
+            def settle(done, measured=None) -> list[int]:
                 freed = []
                 for fut in done:
                     task, data, parts, round_no, slot = pending.pop(fut)
-                    if commit(task, parts, _result(fut, task), slot, round_no):
+                    outcome = _result(fut, task)
+                    if native_probe:
+                        level = admitted.pop(fut)
+                        if measured is not None:
+                            measured.append((level, outcome))
+                    if commit(task, parts, outcome, slot, round_no):
                         retries.append((task, data, parts, round_no + 1))
                     freed.append(slot)
                 return freed
@@ -3592,7 +3713,7 @@ def run_batch(
                         guard.after_unit()
                 _flush_sink()
 
-            for index in range(workers):
+            for index in range(native_probe.target if native_probe else workers):
                 if not submit_next(index % len(slots)):
                     break
 
@@ -3605,7 +3726,7 @@ def run_batch(
                 if paused is not None and paused() and not _stopping():
                     drain()
                     _wait_resume()          # 期间收到 stop 会抛 Stopped
-                    for index in range(workers):
+                    for index in range(native_probe.target if native_probe else workers):
                         if not submit_next(index % len(slots)):
                             break
                     continue
@@ -3614,13 +3735,27 @@ def run_batch(
                     _flush_sink()           # 停止也是会话边界，别把内存里的行丢掉
                     break                   # 被 stop 掐住，不再补新任务
 
-                done, _ = wait(pending, return_when=FIRST_COMPLETED)
-                freed = settle(done)
+                started = time.monotonic()
+                measured = [] if native_probe else None
+                target = native_probe.target if native_probe else workers
+                full = native_probe and len(pending) == target and all(n == target for n in admitted.values())
+                rest = native_probe and guard and guard.governor.effective_duty < 1
+                done, _ = wait(pending, return_when=ALL_COMPLETED if rest else FIRST_COMPLETED)
+                freed = settle(done, measured)
                 # 先结清当前完成的图片，再按本轮忙碌时间让步一次。
                 if guard is not None:
                     guard.after_unit()
                 # 写盘/让步期间返回的结果也一并结清，再补齐空槽，避免拆散下一批。
-                freed.extend(settle([fut for fut in pending if fut.done()]))
+                freed.extend(settle([fut for fut in pending if fut.done()], measured))
+                if native_probe:
+                    old_duty = native_probe.duty
+                    native_probe.refresh()
+                    native_probe.observe(measured, time.monotonic() - started,
+                        full=full and old_duty == native_probe.duty and not refinement_ids)
+                    for _ in range(native_probe.target - len(pending)):
+                        if not submit_next(0):
+                            break
+                    continue
                 for slot in freed:
                     submit_next(slot)
         if _stopping():
@@ -3629,6 +3764,8 @@ def run_batch(
         _finish_refinements()
         return stats
     finally:
+        if native_probe:
+            native_probe.save()
         try:
             if settlements:
                 sink.flush()
@@ -4416,6 +4553,16 @@ def run_client(args, ops: OpsConfig, table: dict,
     parts_want = requested(parts_env or os.environ.get('FOXLABEL_PARTS', ''))
     max_failures = max(0, int(getattr(args, "max_failures", 3) or 0))
     managed_shard = bool(parts_want and os.environ.get("FOXLABEL_PACKAGE"))
+    append_contexts = {}
+    if 'nl' in parts_want.split(',') and has_snapshot(out_dir):
+        saved_contexts = snapshot_state(out_dir).get('append_contexts') or {}
+        for image_id, payload in saved_contexts.items():
+            if not isinstance(payload, dict):
+                continue
+            caption = _caption_refinement_base(payload)
+            tokens = caption_training_tokens(payload)
+            if caption and tokens is not None:
+                append_contexts[str(image_id)] = {'caption': caption, 'tokens': tokens}
     retry_budget = max(0, int(retry_budget or 0))
     retry_ids: set[str] | None = None
     if only_failed:
@@ -4473,13 +4620,29 @@ def run_client(args, ops: OpsConfig, table: dict,
         guard = ResourceGuard(
             policy,
             data_dir=out_dir,
-            device_name=str(fp.get("device") or ""),
+            device_name=str(getattr(args, "guard_gpu_name", None) or fp.get("device") or ""),
             verbose=True,
         )
+        guard.watchdog.gpu_index = getattr(args, "guard_gpu_index", None)
         if config_path := os.environ.get('LULYNX_CENTER_DUTY_CONFIG'):
             from .runtime.live_duty import LiveDuty
             guard.live_duty = LiveDuty(guard, config_path, Path(config_path).with_name('duty-feedback.json'))
+            session = os.environ.get("LULYNX_CENTER_GUARD_SESSION")
+            if session and guard.policy.continuous_minutes > 0:
+                from .runtime.guard_rest import ManagedRest
+                guard.watchdog.managed_rest = ManagedRest(Path(config_path).with_name("guard-rest.json"), session)
 
+    native_probe = None
+    identity = getattr(args, "native_probe", None)
+    if identity and guard and len(clients) == 1 and concurrency > 1:
+        from .inference.adaptive_concurrency import LanguageConcurrency
+        center_dir = Path(os.environ.get("LULYNX_CENTER_DUTY_CONFIG") or
+                          Path(__file__).resolve().parents[1] / "work/center/center.json").parent
+        native_probe = LanguageConcurrency(center_dir / "native-concurrency",
+            {**identity, "input_pixels": base_pixels, "prompt": prompt_name}, concurrency, guard)
+    elif identity and not guard:
+        concurrency = min(4, concurrency)
+        _log(f"[自动并发] 硬件保护已关闭，本次固定为 {concurrency}")
     caption_output_files = None
 
     def include_completed_captions(group, tasks, observations, selected_ids) -> None:
@@ -4529,7 +4692,8 @@ def run_client(args, ops: OpsConfig, table: dict,
                             from dataclasses import replace
                             observed_task = replace(
                                 observed_task, training_tags=tuple(final_tag[0].get("tags") or ()))
-                    observations[image_id] = (token_count, observed_task)
+                    caption = _caption_refinement_base(payload)
+                    observations[image_id] = (token_count, observed_task, caption)
         finally:
             index.close()
 
@@ -4577,7 +4741,9 @@ def run_client(args, ops: OpsConfig, table: dict,
                 parts_env=parts_want, completed_parts=completed_parts,
                 training_tags=training_tags, count_total=False,
                 refinement_baselines={image_id: value[0] for image_id, value in short.items()},
+                refinement_captions={image_id: value[2] for image_id, value in short.items()},
                 refinement_ids=set(short),
+                native_probe=native_probe,
             )
         finally:
             stats.refining = False
@@ -4638,8 +4804,10 @@ def run_client(args, ops: OpsConfig, table: dict,
                 failure_ledger=failure_ledger,
                 only_ids=retry_ids,
                 parts_env=parts_want, completed_parts=completed_parts, training_tags=training_tags,
+                append_contexts=append_contexts,
                 caption_observations=caption_observations if output.wants_nl else None,
                 caption_selected_ids=caption_selected_ids if output.wants_nl else None,
+                native_probe=native_probe,
             )
             truncated = bool(limit_total) and full_count > len(tasks)
             if not truncated:
@@ -4739,8 +4907,10 @@ def run_client(args, ops: OpsConfig, table: dict,
                 failure_ledger=failure_ledger,
                 only_ids=retry_ids,
                 parts_env=parts_want, completed_parts=completed_parts, training_tags=training_tags,
+                append_contexts=append_contexts,
                 caption_observations=caption_observations if output.wants_nl else None,
                 caption_selected_ids=caption_selected_ids if output.wants_nl else None,
+                native_probe=native_probe,
             )
             if remaining:
                 remaining = max(0, remaining - counter["n"])
@@ -4957,14 +5127,15 @@ def run_client(args, ops: OpsConfig, table: dict,
                      f"每 {sink.rows_per_file} 行一片{extra}")
 
         if guard is not None:
-            guard.start()
             # 守护线程的首轮采样是异步的，不等它的话，开跑后前几秒读到的还是
             # 初始的 ok。真实原因是"磁盘已经不足却照样开始写"——这类问题越早
             # 拦住越便宜，所以这里同步采一次，读数还能顺手打给人看。
             pre = guard.watchdog.sample_once()
+            guard.watchdog.state = pre
             print(f"[guard] {pre.describe()}")
             if pre.level == "stop":
                 raise Stopped(pre.describe())
+            guard.start()
 
         if hf_repo:
             token = args.hf_token or os.environ.get("HF_TOKEN")

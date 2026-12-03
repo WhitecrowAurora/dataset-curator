@@ -28,21 +28,63 @@ from typing import Callable, Iterable
 DEFAULT_CHUNK = 8 << 20
 
 
+def _unique_secrets(values) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(value for value in values if isinstance(value, str) and value))
+
+
+def _redact_text(text: str, values) -> str:
+    for value in values:
+        text = text.replace(value, "[已隐藏]")
+    return text
+
+
+def _redact_report(value, values):
+    if isinstance(value, str):
+        return _redact_text(value, values)
+    if isinstance(value, dict):
+        return {_redact_text(key, values) if isinstance(key, str) else key: _redact_report(item, values)
+                for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_report(item, values) for item in value]
+    return value
+
+
+def format_report(report: dict, *, limit: int = 4096, redact_values=()) -> str:
+    try:
+        text = json.dumps(report, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        text = str(report)
+    text = _redact_text(text, redact_values)
+    return text if len(text) <= limit else text[:limit] + "…（报告已截断）"
+
+
 class BlobClientError(Exception):
     """带上下文的上传失败（哪一步、哪个文件）。"""
 
-    def __init__(self, message: str, *, code: int | None = None, report: dict | None = None, endpoint: str = ""):
+    def __init__(self, message: str, *, code: int | None = None, report: dict | None = None,
+                 endpoint: str = "", redact_values=()):
         super().__init__(message)
         self.code = code
-        self.report = report or {}
         self.endpoint = endpoint
+        self.redact_values = _unique_secrets(redact_values)
+        self.report = _redact_report(report or {}, self.redact_values)
+
+    def __str__(self) -> str:
+        message = _redact_text(super().__str__(), self.redact_values)
+        return f"{self.endpoint}：{message}" if self.endpoint and not message.startswith(self.endpoint) else message
+
+    def diagnostic(self) -> str:
+        message = str(self)
+        if self.report:
+            message += f"；服务器报告：{format_report(self.report, redact_values=self.redact_values)}"
+        return message
 
     @property
     def permanent(self) -> bool:
-        return self.code is not None and 400 <= self.code < 500 and self.code not in (408, 429)
+        return self.code is not None and 400 <= self.code < 500 and self.code not in (408, 425, 429)
 
     @classmethod
-    def from_http(cls, exc: urllib.error.HTTPError, method: str, path: str):
+    def from_http(cls, exc: urllib.error.HTTPError, method: str, path: str, *, redact_values=()):
         detail, report = "", {}
         try:
             raw = exc.read(8 * 1024 * 1024 if path == '/api/blob/reconcile' else 128 * 1024).decode("utf-8", "replace")
@@ -51,13 +93,18 @@ class BlobClientError(Exception):
             except ValueError:
                 body = {}
             if isinstance(body, dict):
-                detail = str(body.get("error") or "")
+                value = body.get("error") or body.get("detail") or body.get("message") or ""
+                detail = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
                 report = body.get("report") if isinstance(body.get("report"), dict) else {}
             detail = detail or raw[:300]
         except (OSError, http.client.HTTPException):
             pass
+        redact_values = _unique_secrets(redact_values)
+        detail = " ".join(_redact_text(detail, redact_values).split())[:1000]
+        report = _redact_report(report, redact_values)
         endpoint = f"{method} {path} → HTTP {exc.code}"
-        return cls(detail or f"请求失败（HTTP {exc.code}）", code=exc.code, report=report, endpoint=endpoint)
+        return cls(detail or f"请求失败（HTTP {exc.code}）", code=exc.code, report=report,
+                   endpoint=endpoint, redact_values=redact_values)
 
 
 @dataclass
@@ -125,7 +172,15 @@ class BlobClient:
             with self._opener.open(req, timeout=timeout) as resp:
                 raw = resp.read()
         except urllib.error.HTTPError as exc:
-            raise BlobClientError.from_http(exc, method, path) from exc
+            redact_values = []
+            for key, value in self._headers().items():
+                if value and any(name in key.lower() for name in
+                                 ("secret", "token", "api-key", "api_key", "authorization")):
+                    redact_values.append(str(value))
+                    if key.lower() == "authorization" and " " in str(value):
+                        redact_values.append(str(value).split(None, 1)[1])
+            raise BlobClientError.from_http(exc, method, path,
+                                            redact_values=_unique_secrets(redact_values)) from exc
         except urllib.error.URLError as exc:
             raise BlobClientError(f"{method} {path} 连不上：{exc.reason}") from exc
         except http.client.HTTPException as exc:
@@ -150,7 +205,9 @@ class BlobClient:
 
     def _retry(self, fn: Callable[[], dict], what: str) -> dict:
         last: Exception | None = None
-        for attempt in range(self.retries):
+        from .center_runtime.transport_routes import RetryAttempts
+        attempts = RetryAttempts(self.base_url, self.network, self.retries)
+        for attempt in attempts:
             if self.deadline is not None and time.monotonic() >= self.deadline:
                 raise BlobClientError('回传等待时间已到，本机产物保留')
             try:
@@ -160,12 +217,19 @@ class BlobClient:
                 # 400/401/403/413 这类是参数或权限问题，重试没意义，直接抛
                 if exc.permanent:
                     raise
+                if not attempts.can_retry():
+                    break
                 time.sleep(min(2 ** attempt, 10))
             except OSError as exc:
                 last = exc
+                if not attempts.can_retry():
+                    break
                 time.sleep(min(2 ** attempt, 10))
-        raise BlobClientError(f"{what} 重试 {self.retries} 次仍失败：{last}",
-                              code=getattr(last, 'code', None), report=getattr(last, 'report', None))
+        last_message = last.args[0] if isinstance(last, BlobClientError) and last.args else str(last)
+        raise BlobClientError(f"{what} 尝试 {attempts.count} 次仍失败；最后错误：{last_message}",
+                              code=getattr(last, 'code', None), report=getattr(last, 'report', None),
+                              endpoint=getattr(last, 'endpoint', ''),
+                              redact_values=getattr(last, 'redact_values', ()))
 
     # ---------------------------------------------------------------- 分块
 
@@ -226,9 +290,18 @@ class BlobClient:
             local_sha.update(buf)
             if sha not in have:
                 try:
-                    self._retry(lambda: self._request(
-                        "POST", f"/api/blob/chunk?sha={sha}", body=buf,
-                        headers={"Content-Type": "application/octet-stream"}), f"上传块 {sha[:12]}")
+                    attempted = False
+                    def put_chunk():
+                        nonlocal attempted
+                        # 超时可能发生在服务端已收块之后，重试前先核对，切线同样适用。
+                        if attempted:
+                            known = self._request("GET", f"/api/blob/have?sha={sha}")
+                            if sha in (known.get("have") or []):
+                                return known
+                        attempted = True
+                        return self._request("POST", f"/api/blob/chunk?sha={sha}", body=buf,
+                                             headers={"Content-Type": "application/octet-stream"})
+                    self._retry(put_chunk, f"上传块 {sha[:12]}")
                 except BlobClientError as exc:
                     return UploadReport(name, False, error=str(exc), chunks=len(shas),
                                         error_code=exc.code, error_report=exc.report,

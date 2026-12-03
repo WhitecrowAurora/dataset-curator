@@ -3567,15 +3567,19 @@ class ApiHandler(BaseHTTPRequestHandler):
     def _json(self, code: int, obj, extra: dict | None = None) -> None:
         if getattr(self, "_responded", False):
             return
-        self._responded = True
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self._json_parts(code, (body,), extra)
+
+    def _json_parts(self, code, parts, extra=None):
+        self._responded = True
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(sum(map(len, parts))))
         for key, value in (extra or {}).items():
             self.send_header(key, value)
         self.end_headers()
-        self.wfile.write(body)
+        for part in parts:
+            self.wfile.write(part)
 
     def _read_json(self, limit: int | None = None, strict: bool = False) -> dict:
         limit = self.MAX_BODY if limit is None else limit

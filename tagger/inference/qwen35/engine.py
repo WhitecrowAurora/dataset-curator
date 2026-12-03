@@ -10,12 +10,14 @@ import torch
 
 from ..qwen3vl.engine import CaptionResult
 from .batching import RequestLengths, RequestSampler, prepare_batch
+from .feature_cache import PrefixKVCache, PreparedInputCache, prefill
 from .weights import load_model
 
 
 class CaptionEngine:
     def __init__(self, metadata, gguf, mmproj, *, device="cpu", max_pixels=1_000_000, context_capacity=8192,
-                 optimized="auto", linear_backend="auto", decode_graph=True):
+                 optimized="auto", linear_backend="auto", decode_graph=True,
+                 input_cache_enabled=False, prefix_cache_enabled=False):
         from transformers import AutoProcessor
         self.device = torch.device(device)
         self.dtype = torch.float16 if self.device.type == "cuda" else torch.float32
@@ -23,6 +25,8 @@ class CaptionEngine:
         self.decode_graph = decode_graph
         self.supports_continuous = self.device.type == "cuda"
         self._batch_session = None
+        self.input_cache = PreparedInputCache(input_cache_enabled)
+        self.prefix_cache = PrefixKVCache(prefix_cache_enabled)
         self.processor = AutoProcessor.from_pretrained(str(metadata), local_files_only=True, trust_remote_code=False)
         self.processor.chat_template = (Path(__file__).parents[2] / "hair_color/torii_chat_template.jinja").read_text(encoding="utf-8")
         self.model = load_model(metadata, gguf, mmproj, device=self.device, dtype=self.dtype, optimized=optimized,
@@ -38,19 +42,36 @@ class CaptionEngine:
             self.runtime_info["libraries"]["triton"] = triton.__version__
         self.eos = {self.model.config.text_config.eos_token_id}
         self.eos.update(self.processor.tokenizer.convert_tokens_to_ids(v) for v in ("<|im_end|>", "<|endoftext|>"))
+        self.vision_start_token = self.processor.tokenizer.convert_tokens_to_ids("<|vision_start|>")
         self.last_timings = {}
+
+    def configure_cache(self, *, input_cache_enabled, prefix_cache_enabled):
+        self.input_cache.configure(input_cache_enabled)
+        self.prefix_cache.configure(prefix_cache_enabled)
+        return self.cache_snapshot()
+
+    def cache_snapshot(self):
+        return {"input": self.input_cache.snapshot(), "prefix": self.prefix_cache.snapshot()}
 
     def create_session(self, batch_size):
         from .session import CaptionSession
         return CaptionSession(self, batch_size)
 
     def prepare_request(self, request):
+        key = self.input_cache.key(request.image, request.system, request.prompt, self.max_pixels)
+        cached = self.input_cache.get(key)
+        if cached is not None:
+            return replace(request, prepared=cached)
         messages = [{"role": "system", "content": request.system}, {"role": "user", "content": [
             {"type": "image"}, {"type": "text", "text": request.prompt}]}]
         text = self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
         inputs = self.processor(text=[text], images=[request.image], return_tensors="pt",
                                 images_kwargs={"max_pixels": self.max_pixels, "min_pixels": min(65536, self.max_pixels)})
+        self.input_cache.put(key, inputs)
         return replace(request, prepared=inputs)
+
+    def prefill_batch(self, inputs, positions, histories, sizes):
+        return prefill(self, inputs, positions, histories, sizes)
 
     @torch.inference_mode()
     def generate_batch(self, requests):

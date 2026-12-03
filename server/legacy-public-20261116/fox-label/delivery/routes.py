@@ -89,7 +89,7 @@ def handle(handler, dispatch, method, writable):
             try:
                 if method == 'GET' and path == '/api/blob/resume':
                     pkg = dispatch._row(c, 'SELECT sha256 FROM packages WHERE repo=? AND id=?', (lease['repo'], lease['pkg']))
-                    out = snapshot(c, lease['repo'], lease['pkg'], pkg['sha256'])
+                    out = snapshot(c, lease['repo'], lease['pkg'], pkg['sha256'], encoded=True)
                 elif method == 'POST' and path == '/api/blob/reconcile':
                     body = handler._read_json()
                     if not isinstance(body, dict) or body.get('artist_policy', 'pause') not in ('pause', 'ignore', 'force'):
@@ -158,7 +158,12 @@ def handle(handler, dispatch, method, writable):
         else:
             handler._json(404, {"error": "未知回传接口"})
             return True
-        handler._json(200, out)
+        if path == '/api/blob/resume':
+            rows = out.pop('rows')
+            meta = json.dumps(out, ensure_ascii=False).encode('utf-8')
+            handler._json_parts(200, (meta[:-1], b',"rows":', rows, b'}'))
+        else:
+            handler._json(200, out)
     except dispatch.AuthError as e:
         handler._json(401, {"error": str(e)})
     except dispatch.LeaseError as e:

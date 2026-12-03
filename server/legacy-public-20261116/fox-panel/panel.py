@@ -2301,7 +2301,7 @@ class PanelHandler(BaseHTTPRequestHandler):
             return self._static('result-exports.js','','application/javascript; charset=utf-8')
         if path in ('/static/image-review.js', '/static/image-review.css'):
             return self._static(path.rsplit('/', 1)[1], '', 'application/javascript; charset=utf-8' if path.endswith('.js') else 'text/css; charset=utf-8')
-        if path in ('/static/monitor.css', '/static/monitor.js', '/static/monitor-charts.js'):
+        if path in ('/static/monitor.css', '/static/monitor.js', '/static/monitor-charts.js', '/static/monitor-members.js'):
             content_type = 'application/javascript' if path.endswith('.js') else 'text/css'
             return self._static(path.rsplit('/', 1)[1], '', content_type + '; charset=utf-8')
         if path == '/static/client-versions.js':

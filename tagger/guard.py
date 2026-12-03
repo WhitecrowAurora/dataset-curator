@@ -198,14 +198,15 @@ def _smi_path() -> str | None:
     return _find_nvidia_smi()
 
 
-def _read_gpu() -> tuple[float, float, float]:
+def _read_gpu(index: int | None = None) -> tuple[float, float, float]:
     """(利用率0-1, 温度°C, 显存已用GB)。读不到返回 0。"""
     exe = _smi_path()
     if not exe:
         return 0.0, 0.0, 0.0
     try:
         out = subprocess.run(
-            [exe, "--query-gpu=utilization.gpu,temperature.gpu,memory.used",
+            [exe, *([] if index is None else ["-i", str(index)]),
+             "--query-gpu=utilization.gpu,temperature.gpu,memory.used",
              "--format=csv,noheader,nounits"],
             capture_output=True, text=True,
             encoding="utf-8", errors="replace",
@@ -331,6 +332,8 @@ class GuardWatchdog(threading.Thread):
         self._stop = threading.Event()
         self._started_at = time.time()
         self._resume_after = 0.0
+        self.gpu_index = None
+        self.managed_rest = None
         # GPU 读数连续为 0 的次数 / 是否读到过非零读数。用来区分"没有
         # NVIDIA 卡的机器"（从来读不到，不拦）和"传感器/驱动中途死了"
         # （读到过、后来全是 0，必须拦——不然温度熔断从此失效，等于
@@ -351,7 +354,7 @@ class GuardWatchdog(threading.Thread):
         return u.free / 1024 ** 3, (u.free / u.total if u.total else 1.0)
 
     def sample_once(self) -> GuardState:
-        util, temp, vram = _read_gpu()
+        util, temp, vram = _read_gpu(self.gpu_index) if self.gpu_index is not None else _read_gpu()
         free_gb, free_pct = self._disk()
         p = self.policy
         st = GuardState(
@@ -382,7 +385,13 @@ class GuardWatchdog(threading.Thread):
             if not st.reasons:
                 st.reasons.append(f"冷却中 {temp:.0f}°C > 恢复线 {p.temp_resume_c:.0f}°C")
 
-        if p.continuous_minutes > 0 and st.session_minutes >= p.continuous_minutes:
+        if self.managed_rest is not None:
+            st.session_minutes, resting = self.managed_rest.update(now, p)
+            if resting:
+                if st.level != "stop":
+                    st.level = "pause"
+                st.reasons.append(f"已达到连续运行时间，按配置休息 {p.rest_minutes:.0f} 分钟")
+        elif p.continuous_minutes > 0 and st.session_minutes >= p.continuous_minutes:
             # 到点就重置计时并进入强制休息。不重置的话 session_minutes 只增
             # 不减，一旦触发就永远 pause——"连续 N 分钟休 M 分钟"变成
             # "跑满 N 分钟后整个进程停摆"。
@@ -441,6 +450,8 @@ class GuardWatchdog(threading.Thread):
 
     def stop(self) -> None:
         self._stop.set()
+        if self.managed_rest is not None:
+            self.managed_rest.update(time.time(), self.policy, closing=True)
 
     def wait_can_run(self, *, max_wait_min: float = 60.0,
                      poll_s: float = 2.0, on_wait=None) -> GuardState:

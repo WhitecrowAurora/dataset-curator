@@ -41,6 +41,7 @@ export function PageHeader({
   title,
   description,
   badges,
+  middle,
   actions,
   icon,
 }: {
@@ -48,6 +49,7 @@ export function PageHeader({
   title: string
   description?: string
   badges?: ReactNode
+  middle?: ReactNode
   actions?: ReactNode
   icon?: ReactNode
 }) {
@@ -68,6 +70,7 @@ export function PageHeader({
           {description && <p className="mt-0.5 max-w-[62ch] text-[12.5px] text-lx-secondary">{description}</p>}
         </div>
       </div>
+      {middle && <div className="min-w-0 flex-1 basis-[24rem] self-center">{middle}</div>}
       {(badges || actions) && (
         <div className="flex flex-wrap items-center gap-2">
           {badges}
@@ -84,16 +87,19 @@ export function SheetHead({
   title,
   count,
   hint,
+  center,
   trailing,
 }: {
   id?: string
   title: string
   count?: number | string
   hint?: ReactNode
+  center?: ReactNode
   trailing?: ReactNode
 }) {
   return (
-    <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 px-3.5 pb-2 pt-3.5 md:px-5">
+    <div className={cx('flex flex-wrap justify-between gap-x-3 px-3.5 pb-2 pt-3.5 md:px-5',
+      center ? 'items-center gap-y-2' : 'items-baseline gap-y-1')}>
       <div className="min-w-0">
         <h2 id={id} className="m-0 flex items-baseline gap-2 text-[15px] font-semibold text-lx">
           {title}
@@ -103,8 +109,9 @@ export function SheetHead({
         </h2>
         {hint && trailing && <p className="m-0 mt-0.5 text-xs text-lx-muted">{hint}</p>}
       </div>
+      {center && <div className="min-w-[18rem] flex-1">{center}</div>}
       {trailing ? (
-        <div className="shrink-0 self-center">{trailing}</div>
+        <div className={cx('shrink-0 self-center', center ? 'ml-auto' : undefined)}>{trailing}</div>
       ) : (
         hint && <p className="m-0 text-xs text-lx-muted">{hint}</p>
       )}
@@ -115,20 +122,22 @@ export function SheetHead({
 export function SectionPanel({
   title,
   description,
+  center,
   trailing,
   children,
   className,
 }: {
   title?: string
   description?: string
+  center?: ReactNode
   trailing?: ReactNode
   children: ReactNode
   className?: string
 }) {
-  const hasHead = Boolean(title || description || trailing)
+  const hasHead = Boolean(title || description || center || trailing)
   return (
     <section className={cx('lx-sheet', className)}>
-      {hasHead && <SheetHead title={title ?? ''} hint={description} trailing={trailing} />}
+      {hasHead && <SheetHead title={title ?? ''} hint={description} center={center} trailing={trailing} />}
       <div className={cx('px-3.5 pb-4 md:px-5', hasHead ? 'border-t border-lx pt-3' : 'pt-4')}>
         {children}
       </div>

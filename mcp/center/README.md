@@ -46,6 +46,8 @@
 
 画师冲突时，用 `center_devices(device_id)` 读取当前设备 `state.artist_review.image_ids`。用 `center_artist_review(device_id, session_id, request_id, lease_id, policy)` 处理当前分片。`ignore` 保留争议原文并记录，`force` 按画师表备份、重写并补报。重试沿用同一个 request_id。
 
+服务器自动强制注入后仍无法安全处理的分片，使用 `center_artist_review_queue` 查看队列、SSH 目录和未识别前缀；在服务器队列目录中修正 JSONL 后，调用 `center_artist_review_retry(lease_id)` 按中心画师总表重新注入并验收。待处理期间对应分项不会重新派发；失败继续保留队列和锁，成功后解除。
+
 只支持 stdio 的 AI 客户端可使用 `bridge.py`，Python 3.10+，无需额外安装依赖：
 
 ```json

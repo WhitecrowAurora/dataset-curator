@@ -3,7 +3,7 @@ import { api, type CenterExecution, type CenterOptions } from '../../lib/api'
 import { ChoiceGrid, ToggleRow } from '../ui/controls'
 import { SettingRow } from '../ui/launcher'
 import { AdvancedSettings } from '../ui/FormSections'
-import { ENGINE_LABELS, TORII_MODEL, enginePrecisions } from '../../lib/nlEngines'
+import { ENGINE_LABELS, TORII_MODEL, enginePrecisions, supportsMxfp8Device } from '../../lib/nlEngines'
 import { PRECISION_LABELS } from '../../lib/setup'
 import { ConcurrencyControl } from '../ui/ConcurrencyControl'
 import { LanguageModels } from './LanguageModels'
@@ -38,6 +38,12 @@ export function ExecutionSettings({ value, onChange, mode, disabled, token, onTo
   const [error, setError] = useState('')
   const torii = value.nl_model === TORII_MODEL
   const localTorii = torii && value.inference_source === 'local'
+  const mxfp8ModelReady = Boolean(catalog?.nl_models.find((model) => model.key === value.nl_model)?.mxfp8_ready)
+  const mxfp8HardwareReady = supportsMxfp8Device(value.nl_device, catalog?.devices ?? [])
+  const mxfp8Available = mxfp8ModelReady && mxfp8HardwareReady
+  const mxfp8Notice = !mxfp8HardwareReady
+    ? 'MXFP8 需要 SM120（RTX 50 系）显卡。'
+    : !mxfp8ModelReady ? '当前 NL 模型没有已准备的 MXFP8 1×32 checkpoint。' : ''
   useEffect(() => {
     api.centerOptions().then(setCatalog).catch((e) => setError(String(e)))
   }, [])
@@ -45,8 +51,11 @@ export function ExecutionSettings({ value, onChange, mode, disabled, token, onTo
     if (!disabled && !setupFields.includes('nl_precision') && value.inference_source === 'local' && value.nl_engine === 'native'
       && !enginePrecisions(value.nl_engine).includes(value.nl_precision)) {
       onChange({ ...value, nl_precision: 'q6' })
+    } else if (!disabled && catalog && !setupFields.includes('nl_precision') && value.inference_source === 'local'
+      && value.nl_engine === 'native' && value.nl_precision === 'mxfp8' && !mxfp8Available) {
+      onChange({ ...value, nl_precision: 'q6' })
     }
-  }, [value, onChange, disabled, setupFields])
+  }, [value, onChange, disabled, setupFields, catalog, mxfp8Available])
   const put = <K extends keyof CenterExecution>(key: K, v: CenterExecution[K]) =>
     onChange({ ...value, [key]: v })
   const device = (key: 'tag_device' | 'nl_device') => (
@@ -139,7 +148,10 @@ export function ExecutionSettings({ value, onChange, mode, disabled, token, onTo
           <SettingRow label="NL 权重量化精度">
             <ChoiceGrid options={torii ? ['q6'] : enginePrecisions(value.nl_engine)}
               value={value.nl_precision} onChange={(v) => put('nl_precision', v)} disabled={disabled || setupFields.includes('nl_precision')}
-              size="sm" ariaLabel="NL 权重量化精度" renderLabel={(v) => LABELS[v] ?? v} />
+              size="sm" ariaLabel="NL 权重量化精度" renderLabel={(v) => LABELS[v] ?? v}
+              optionDisabled={(v) => v === 'mxfp8' && !mxfp8Available}
+              optionDisabledTitle={(v) => v === 'mxfp8' ? mxfp8Notice : undefined} />
+            {value.nl_engine === 'native' && !mxfp8Available && <p className="mt-1 text-xs text-lx-dim">{mxfp8Notice}</p>}
           </SettingRow>
           {!torii && value.nl_engine !== 'native' && <SettingRow label="NL 显存比例" help="范围 0.1~0.98"
             notice={value.gpu_mem > 0 && value.gpu_mem < 0.1 ? '显存比例请设为 0（自动），或 0.1～0.98。' : ''}>

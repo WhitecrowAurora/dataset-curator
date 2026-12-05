@@ -574,7 +574,7 @@ def _gpu_lines() -> list[str]:
         return []
 
 
-def _device_options() -> list[str]:
+def _device_options(gpus=None) -> list[str]:
     """新建任务页「设备」可勾选的清单。
 
     cuda:N 按**本机实际卡数**生成，不写死。写死 cuda:0/cuda:1 的结果是：
@@ -582,19 +582,29 @@ def _device_options() -> list[str]:
     只列了两项"。`auto` 与 `cpu` 恒在——它们是"不要多卡"的那两种表达。
     """
     opts = ["auto"]
-    try:
-        from ..hardware import visible_gpus
+    if gpus is None:
+        try:
+            from ..hardware import visible_gpus
 
-        # ★必须用**枚举后的序号**（0..n-1），不能用 g.index：cuda:N 是 torch 的
-        #   逻辑设备号，而 g.index 是 nvidia-smi 的物理号。设了
-        #   CUDA_VISIBLE_DEVICES=2,3 时，torch 只有 0/1，这里若给出 cuda:2/cuda:3，
-        #   用户一选就是 "invalid device ordinal"。没有设变量时两者恰好相等，
-        #   所以平时测不出来。
-        opts += [f"cuda:{i}" for i, _ in enumerate(visible_gpus())]
-    except Exception:                # noqa: BLE001 - 探测失败就只给 auto/cpu
-        pass
+            gpus = visible_gpus()
+        except Exception:                # noqa: BLE001 - 探测失败就只给 auto/cpu
+            gpus = []
+    # ★必须用**枚举后的序号**（0..n-1），不能用 g.index：cuda:N 是 torch 的
+    #   逻辑设备号，而 g.index 是 nvidia-smi 的物理号。设了
+    #   CUDA_VISIBLE_DEVICES=2,3 时，torch 只有 0/1，这里若给出 cuda:2/cuda:3，
+    #   用户一选就是 "invalid device ordinal"。没有设变量时两者恰好相等，
+    #   所以平时测不出来。
+    opts += [f"cuda:{i}" for i, _ in enumerate(gpus)]
     opts.append("cpu")
     return opts
+
+
+def _mxfp8_device_options(gpus) -> list[str]:
+    """Visible CUDA devices whose exact SM version matches the MXFP8 kernel."""
+    supported = [f"cuda:{i}" for i, gpu in enumerate(gpus) if gpu.supports_mxfp8]
+    if gpus and gpus[0].supports_mxfp8:
+        supported.insert(0, "auto")
+    return supported
 
 
 def _weight_state(key: str, spec: dict[str, Any]) -> dict[str, Any]:
@@ -663,6 +673,12 @@ def _defaults() -> dict:
         raw_models = {}
         raw_tiers = []
     models_dir = _repo_root() / "models"
+    try:
+        from ..hardware import visible_gpus
+
+        visible_devices = visible_gpus()
+    except Exception:                # noqa: BLE001 - hardware probing is optional
+        visible_devices = []
     # ★默认权重目录必须跟**默认后端**走。这里以前写死 models/wd-eva02，而
     #   configs/tiers.yaml 的默认后端是 pixai：于是新建任务一打开，"权重目录"
     #   就填着一个 pixai 根本认不了（那时还整个不收这个字段）的 wd-eva02 目录，
@@ -737,7 +753,8 @@ def _defaults() -> dict:
         "tag_mode": str(tagging.get("mode") or "batch"),
         # 设备多选项（含 cuda:N，按本机卡数生成）。前端不自己拼这张表：
         # 页面不该知道这台机器有几张卡。
-        "devices": _device_options(),
+        "devices": _device_options(visible_devices),
+        "mxfp8_devices": _mxfp8_device_options(visible_devices),
         # 精度以前在这里写死成 "bf16"：配置里写 fp32/fp16 时页面照样显示 bf16，
         # 用户以为自己改过、其实表单提交的还是 bf16。这类"显示与实际不一致"
         # 正是精度问题反复出现的根源，一律从配置读、只留一个兜底。

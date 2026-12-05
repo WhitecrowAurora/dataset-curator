@@ -17,8 +17,8 @@ class Inventory:
     def bindings(self):
         return (read_json(self.path) or {}).get("bindings", [])
 
-    def bind(self, repo, package, source, out_dir):
-        if self.center.runtime.active or self.center.history.running:
+    def bind(self, repo, package, source, out_dir, *, automatic=False):
+        if not automatic and (self.center.runtime.active or self.center.history.running):
             raise ValueError("请先退出托管再关联本地目录")
         source, output = Path(source).resolve(), Path(out_dir).resolve()
         if not source.is_file() or not str(source).lower().endswith((".tar", ".tar.gz", ".tgz", ".zip")):
@@ -27,7 +27,7 @@ class Inventory:
             raise ValueError("请选择产物目录并填写源仓库、源分片路径")
         identity = hashlib.sha256((repo.strip() + "\n" + package.strip()).encode()).hexdigest()
         row = {"id": identity, "repo": repo.strip(), "package": package.strip(),
-               "source": str(source), "out_dir": str(output)}
+               "source": str(source), "out_dir": str(output), "automatic": bool(automatic)}
         rows = [r for r in self.bindings() if r["id"] != identity] + [row]
         stem = shard_stem(row["package"])
         if any(r["id"] != identity and Path(r["out_dir"]).resolve() == output
@@ -36,8 +36,9 @@ class Inventory:
         write_json(self.path, {**(read_json(self.path) or {}), "bindings": rows})
         return self.scan()
 
-    def remove(self, key):
-        if self.center.runtime.active or self.center.history.running:
+    def remove(self, key, *, automatic=False):
+        row = next((r for r in self.bindings() if r['id'] == key), None)
+        if (self.center.runtime.active or self.center.history.running) and not (automatic and row and row.get('automatic')):
             raise ValueError("请先退出托管再修改关联")
         write_json(self.path, {**(read_json(self.path) or {}), "bindings": [r for r in self.bindings() if r["id"] != key]})
 
@@ -80,7 +81,7 @@ class Inventory:
 
     def public(self):
         return [{k: r[k] for k in ("id", "repo", "package", "status", "fingerprint")}
-                for r in self.scan()]
+                for r in self.scan() if not r.get('automatic')]
 
     def unlinked(self, rows=None):
         from ...center_runtime.snapshot import superseded

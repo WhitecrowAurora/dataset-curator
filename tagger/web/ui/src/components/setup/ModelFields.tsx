@@ -2,7 +2,7 @@ import { CheckCircle2 } from 'lucide-react'
 import { ChoiceGrid } from '../ui/controls'
 import { Field } from './SetupFields'
 import { PRECISION_LABELS, setupFieldErrors, type SetupData, type SetupDraft } from '../../lib/setup'
-import { TORII_MODEL, enginePrecisions } from '../../lib/nlEngines'
+import { TORII_MODEL, enginePrecisions, supportsMxfp8Device } from '../../lib/nlEngines'
 
 export function ModelFields({ data, value: d, onChange }: {
   data: SetupData; value: SetupDraft; onChange: (value: SetupDraft) => void;
@@ -10,6 +10,12 @@ export function ModelFields({ data, value: d, onChange }: {
   const errors = setupFieldErrors(d, 2)
   const localNl = d.mode !== 'tag' && d.engine !== 'existing'
   const model = data.catalog.vlm.find((m) => m.key === d.model)
+  const modelHasMxfp8 = Boolean(data.options.nl_models.find((item) => item.key === d.model)?.mxfp8_ready)
+  const mxfp8HardwareReady = supportsMxfp8Device(d.nlDevice, data.options.devices)
+  const mxfp8Available = modelHasMxfp8 && mxfp8HardwareReady
+  const mxfp8DisabledReason = !mxfp8HardwareReady
+    ? 'MXFP8 仅对 SM120（RTX 50 系）显卡开放。'
+    : '当前模型没有已准备的 MXFP8 1×32 checkpoint。'
   const torii = d.model === TORII_MODEL
   const models = d.engine !== 'vllm' && data.catalog.torii
     ? [...data.catalog.vlm, data.catalog.torii] : data.catalog.vlm
@@ -21,7 +27,9 @@ export function ModelFields({ data, value: d, onChange }: {
     {localNl && <Field label="自然语言权重" error={errors.model}>
       <div role="radiogroup" aria-label="自然语言权重" aria-invalid={Boolean(errors.model)} className="grid gap-2 sm:grid-cols-2">
         {models.map((m) => <button key={m.key} type="button" role="radio" aria-checked={d.model === m.key}
-          onClick={() => onChange({ ...d, model: m.key, precision: m.key === TORII_MODEL ? 'q6' : d.precision,
+          onClick={() => onChange({ ...d, model: m.key,
+            precision: m.key === TORII_MODEL || (d.precision === 'mxfp8'
+              && !data.options.nl_models.some((item) => item.key === m.key && item.mxfp8_ready)) ? 'q6' : d.precision,
             backend: m.key === TORII_MODEL && d.mode === 'both' && d.backend === 'none'
               ? data.catalog.tag.find((tag) => tag.backend === 'pixai')?.backend ?? data.catalog.tag[0]?.backend ?? 'none' : d.backend })}
           className={`min-w-0 rounded-lx-sm border p-3 text-left ${d.model === m.key
@@ -39,7 +47,12 @@ export function ModelFields({ data, value: d, onChange }: {
     {localNl && <Field label="自然语言权重量化" hint={(torii ? data.catalog.torii?.note : model?.note) || undefined}>
       <ChoiceGrid options={precisions}
         value={d.precision} ariaLabel="自然语言权重量化" onChange={(precision) => onChange({ ...d, precision })}
-        className="grid-cols-2" renderLabel={(v) => PRECISION_LABELS[v] ?? v} />
+        className="grid-cols-2" renderLabel={(v) => PRECISION_LABELS[v] ?? v}
+        optionDisabled={(v) => v === 'mxfp8' && !mxfp8Available}
+        optionDisabledTitle={(v) => v === 'mxfp8' ? mxfp8DisabledReason : undefined} />
+      {d.engine === 'native' && !mxfp8Available && <p className="mt-2 text-xs text-lx-dim">
+        {mxfp8DisabledReason}
+      </p>}
     </Field>}
     {d.mode !== 'nl' && d.backend !== 'none' && <Field label="TAG 计算精度">
       <ChoiceGrid options={['bf16', 'tf32', 'fp32', 'fp16']} value={d.tagPrecision} ariaLabel="TAG 计算精度"
@@ -53,7 +66,13 @@ export function SetupDevices({ data, value: d, onChange }: {
   data: SetupData; value: SetupDraft; onChange: (value: SetupDraft) => void;
 }) {
   const device = (key: 'tagDevice' | 'nlDevice', label: string) => <Field label={label}>
-    <select className="lx-select" aria-label={label} value={d[key]} onChange={(e) => onChange({ ...d, [key]: e.target.value })}>
+    <select className="lx-select" aria-label={label} value={d[key]} onChange={(e) => {
+      const selected = e.target.value
+      const compatible = supportsMxfp8Device(selected, data.options.devices)
+        && data.options.nl_models.some((model) => model.key === d.model && model.mxfp8_ready)
+      onChange({ ...d, [key]: selected,
+        ...(key === 'nlDevice' && d.precision === 'mxfp8' && !compatible ? { precision: 'q6' } : {}) })
+    }}>
       <option value="auto">自动</option>
       {data.options.devices.map((v) => <option key={v.value} value={v.value}>{v.name} · {v.vram_gb} GB</option>)}
       {(key === 'tagDevice' || d.engine !== 'vllm') && <option value="cpu">CPU</option>}

@@ -49,10 +49,21 @@ def checkpoint_matrix(checkpoint: Checkpoint, module: str, *, device, dtype, opt
                             bits=bits, optimized=optimized).to(device)
     weight = checkpoint.tensor(module + ".weight")
     inv_scale = checkpoint.optional(module + ".weight_scale_inv")
+    if quant.get("quant_method") == "mxfp8" and weight.dtype == torch.float8_e4m3fn:
+        if embedding:
+            raise ValueError("This MXFP8 checkpoint must keep its token embedding unquantized")
+        if native_precision not in (None, "fp8"):
+            raise ValueError("MXFP8 weights require the FP8 native path")
+        if tuple(quant.get("weight_block_size") or ()) != (1, 32):
+            raise ValueError("MXFP8 requires 1x32 E8M0 block scales")
+        if inv_scale is None or inv_scale.dtype != torch.uint8:
+            raise ValueError("MXFP8 checkpoint must contain raw uint8 E8M0 scales")
+        from .matrices.mxfp8 import MXFP8Matrix
+        return MXFP8Matrix(weight, inv_scale, optimized=optimized).to(device)
     if weight.dtype in (torch.float8_e4m3fn, torch.float8_e5m2, torch.int8):
         if inv_scale is not None:
             if inv_scale.dtype == torch.uint8:
-                inv_scale = (inv_scale.float() - 127).exp2()
+                raise ValueError("Raw E8M0 scales require declared MXFP8 hardware execution; no FP32 expansion")
             scale = inv_scale
             block = tuple(quant.get("weight_block_size") or (128, 128))
         else:
@@ -91,6 +102,36 @@ def checkpoint_matrix(checkpoint: Checkpoint, module: str, *, device, dtype, opt
     return layer
 
 
+def checkpoint_mxfp8_group(checkpoint, modules, *, device, optimized, native_precision):
+    """Concatenate raw CPU tensors before packing or uploading a projection group."""
+    quant = checkpoint.config.get("quantization_config") or {}
+    if tuple(quant.get("weight_block_size") or ()) != (1, 32):
+        raise ValueError("MXFP8 requires 1x32 E8M0 block scales")
+    if native_precision not in (None, "fp8"):
+        raise ValueError("MXFP8 weights require the FP8 native path")
+    from .matrices.mxfp8 import MXFP8Group
+
+    weights, scales = [], []
+    for module in modules:
+        weight = checkpoint.tensor(module + ".weight")
+        scale = checkpoint.optional(module + ".weight_scale_inv")
+        if weight.dtype != torch.float8_e4m3fn or weight.ndim != 2:
+            raise ValueError(f"MXFP8 group requires raw E4M3 weights: {module}")
+        if scale is None or scale.dtype != torch.uint8 or tuple(scale.shape) != (weight.shape[0], weight.shape[1] // 32):
+            raise ValueError(f"MXFP8 group requires raw uint8 E8M0 scales: {module}")
+        weights.append(weight)
+        scales.append(scale)
+    if len({weight.shape[1] for weight in weights}) != 1:
+        raise ValueError("MXFP8 projection group must share its K dimension")
+    widths = tuple(weight.shape[0] for weight in weights)
+    weight = torch.cat(weights, dim=0)
+    scale = torch.cat(scales, dim=0)
+    # All separate checkpoint copies are CPU-only and released before pack and
+    # the single combined upload. No separate GPU projection is ever created.
+    del weights, scales
+    return MXFP8Group(weight, scale, widths, optimized=optimized).to(device)
+
+
 def load_hf_decoder(path, config, *, device, dtype, optimized=False, native_precision=None):
     if native_precision is not None and native_precision not in ("fp8", "int8"):
         raise ValueError("native_precision must be 'fp8', 'int8', or None")
@@ -104,6 +145,18 @@ def load_hf_decoder(path, config, *, device, dtype, optimized=False, native_prec
     embedding = checkpoint_matrix(checkpoint, prefix + ".embed_tokens", device=device, dtype=dtype, embedding=True)
     decoder.embed_tokens = nn.Embedding.from_pretrained(embedding.weight, freeze=True) if isinstance(embedding, nn.Linear) else embedding
     for i, layer in enumerate(decoder.layers):
+        if optimized and (checkpoint.config.get("quantization_config") or {}).get("quant_method") == "mxfp8":
+            for parent, owner_name, names in (
+                (layer.self_attn, "qkv_group", ("q_proj", "k_proj", "v_proj")),
+                (layer.mlp, "gate_up_group", ("gate_proj", "up_proj")),
+            ):
+                stem = "self_attn" if parent is layer.self_attn else "mlp"
+                group = checkpoint_mxfp8_group(
+                    checkpoint, tuple(f"{prefix}.layers.{i}.{stem}.{name}" for name in names),
+                    device=device, optimized=optimized, native_precision=native_precision)
+                parent.add_module(owner_name, group)
+                for name, projection in zip(names, group.projections()):
+                    setattr(parent, name, projection)
         for name, child in list(layer.named_modules()):
             if isinstance(child, nn.Linear):
                 parent, _, attr = name.rpartition(".")

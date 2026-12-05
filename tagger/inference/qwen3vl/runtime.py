@@ -10,8 +10,8 @@ from pathlib import Path
 from ...config import GGUF_PRECISIONS, ConfigError
 
 VERSION = "lulynx-qwen3vl-0.34"
-PRECISIONS = ("fp16", "bf16", "fp8", "int8", "w4a16", "f16", "q4", "q5", "q6", "q8")
-OPTIMIZED_PRECISIONS = ("q4", "q5", "q6", "q8", "fp8", "int8")
+PRECISIONS = ("fp16", "bf16", "fp8", "mxfp8", "int8", "w4a16", "f16", "q4", "q5", "q6", "q8")
+OPTIMIZED_PRECISIONS = ("q4", "q5", "q6", "q8", "fp8", "mxfp8", "int8")
 ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -98,6 +98,36 @@ def specification(profile, *, slots=None, served_name="tagger", decode_attention
         path = (path if path.is_absolute() else ROOT / path).resolve()
     if not (path / "config.json").is_file():
         raise ConfigError(f"专用引擎需要本地模型配置与 tokenizer：{path}")
+    if profile.precision == "mxfp8":
+        try:
+            model_config = json.loads((path / "config.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ConfigError(f"无法读取 MXFP8 模型配置：{path / 'config.json'}") from exc
+        quant = model_config.get("quantization_config") if isinstance(model_config, dict) else None
+        if not isinstance(quant, dict):
+            quant = {}
+        if quant.get("quant_method") != "mxfp8" or tuple(quant.get("weight_block_size") or ()) != (1, 32):
+            raise ConfigError("MXFP8 需要 quant_method=mxfp8 且 weight_block_size 为 [1, 32] 的本地权重")
+        if profile.device_name == "CPU":
+            raise ConfigError("MXFP8 仅支持 SM120 CUDA 显卡，不能使用 CPU")
+        if importlib.util.find_spec("triton") is None:
+            raise ConfigError("MXFP8 需要安装 Triton 才能运行专用 kernel")
+        try:
+            import torch
+            import torch.nn.functional as functional
+            cuda_version = tuple(int(part) for part in (torch.version.cuda or "0.0").split(".")[:2])
+            block_scaled_api = (
+                hasattr(functional, "scaled_mm")
+                and hasattr(functional, "ScalingType")
+                and hasattr(functional.ScalingType, "BlockWise1x32")
+                and hasattr(functional, "SwizzleType")
+                and hasattr(functional.SwizzleType, "SWIZZLE_32_4_4")
+                and hasattr(torch, "float8_e8m0fnu")
+            )
+        except (ImportError, AttributeError, TypeError, ValueError) as exc:
+            raise ConfigError("当前 PyTorch 不包含 MXFP8 block-scaled GEMM 所需接口") from exc
+        if cuda_version < (12, 8) or not block_scaled_api:
+            raise ConfigError("MXFP8 需要 CUDA 12.8 及包含 block-scaled GEMM 的 PyTorch")
     if profile.precision in GGUF_PRECISIONS:
         def local_weight(raw):
             original = Path(raw)

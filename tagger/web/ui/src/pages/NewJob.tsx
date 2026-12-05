@@ -115,7 +115,7 @@ const ENGINE_DEFAULT_PRECISION: Record<string, string> = {
 }
 const ALL_PRECISION_LABELS: Record<string, string> = {
   q5: 'Q5_K_M',
-  fp16: 'FP16', int8: 'INT8',
+  fp16: 'FP16', int8: 'INT8', mxfp8: 'MXFP8（SM120）',
   ...VLLM_PRECISION_LABELS,
   ...GGUF_PRECISION_LABELS,
 }
@@ -845,6 +845,7 @@ export function NewJob({
   // W4A16 不是运行时开关：没有量化权重时选了也只会回退 BF16。所以先弹窗
   // 问"现在量化吗"，用户取消就回到默认的 BF16（见 QuantizeDialog 的说明）。
   const choosePrecision = (v: string) => {
+    setBlockedPrecision('')
     if (v === 'w4a16') {
       setQuantOpen(true)
       return
@@ -1101,6 +1102,7 @@ export function NewJob({
           // 默认 BF16，而服务可能正跑着 FP8。只在 running 时同步——停止后
           // 用户还要接着改，不能被上一轮的旧值反复覆盖。
           const runningPrecision = s.overrides?.precision
+          const runningDevice = s.overrides?.device
           if (
             (s.status === 'ready' || s.status === 'starting') &&
             runningPrecision &&
@@ -1108,6 +1110,9 @@ export function NewJob({
             enginePrecisions(vllmEngine).includes(runningPrecision)
           ) {
             setVllmPrecision(runningPrecision)
+          }
+          if ((s.status === 'ready' || s.status === 'starting') && runningDevice) {
+            setVllmDevice(runningDevice)
           }
           // 本机服务就绪而表单还指着默认地址时，自动对齐端口——用户改了
           // 端口却忘了同步表单，症状是任务跑起来全部超时。
@@ -1218,15 +1223,20 @@ export function NewJob({
     return m.raw_ready ? '只有原始权重，还没压 GGUF' : '目录里没有可用权重'
   }
   /** 这一档精度现在真能用吗。清单里找不到这条模型时不灰（不乱猜）。 */
+  const mxfp8DeviceReady = Boolean(defaults?.mxfp8_devices?.includes(vllmDevice))
+  const mxfp8DisabledReason = !mxfp8DeviceReady
+    ? 'MXFP8 仅支持计算能力 12.0（SM120，RTX 50 系）的 GPU。'
+    : !picked?.mxfp8_ready ? '所选模型没有已准备的 MXFP8 1×32 safetensors 权重。' : ''
   const precisionUsable = (p: string): boolean => {
+    if (p === 'mxfp8') return mxfp8DeviceReady && Boolean(picked?.mxfp8_ready)
     if (!picked) return true
     if (vllmEngine === 'native' && !(p in GGUF_TARGETS)) return Boolean(picked.raw_ready)
     if (vllmEngine === 'vllm') return p !== 'w4a16' || Boolean(picked.quantized)
     return (picked.gguf_ready ?? []).includes(p)
   }
   // 当前选中那档自己就不可用，也要提示（从旧存档恢复过来的组合会撞上这种）。
-  const blockedPrecisionNow =
-    blockedPrecision || (precisionUsable(vllmPrecision) ? '' : vllmPrecision)
+  const blockedPrecisionNow = blockedPrecision && !precisionUsable(blockedPrecision)
+    ? blockedPrecision : precisionUsable(vllmPrecision) ? '' : vllmPrecision
 
   // 「这一套能不能用」按**当前引擎**判（llama.cpp 看有没有压出 GGUF，vLLM 看有
   // 没有原始/量化权重），不再用 `ready`——那是按 tiers.yaml 里写的默认档（f16）
@@ -3170,7 +3180,8 @@ export function NewJob({
                               ? '显存约减半'
                               : vllmPrecision === 'w4a16'
                                 ? vllmEngine === 'native' ? '4bit 量化权重' : '4bit（缺权重则回退 BF16）'
-                                : vllmPrecision === 'int8' ? '8bit 运行时量化'
+                                : vllmPrecision === 'mxfp8' ? 'SM120 MXFP8 block-scaled 权重'
+                                  : vllmPrecision === 'int8' ? '8bit 运行时量化'
                                 : '原精度'
                   }
                 >
@@ -3187,6 +3198,7 @@ export function NewJob({
                     // 没有对应文件的档置灰，但还能点——点了下面会说明去哪儿压。
                     // 真设成 HTML disabled，用户只看到一个按不动的灰块。
                     optionDisabled={(v) => !precisionUsable(v)}
+                    optionDisabledTitle={(v) => v === 'mxfp8' ? mxfp8DisabledReason : undefined}
                     onBlocked={(v) => setBlockedPrecision(v)}
                   />
                 </SettingRow>
@@ -3194,20 +3206,22 @@ export function NewJob({
                 {blockedPrecisionNow && (
                   <div className="flex flex-wrap items-center gap-2 rounded-lx-sm border border-lx-warning/40 bg-lx-warning/5 px-3 py-2 text-[11px] text-lx-warning">
                     <span>
-                      {ALL_PRECISION_LABELS[blockedPrecisionNow] ?? blockedPrecisionNow}
-                      {picked ? `（${picked.key}）` : ''} 这档还没有权重文件：在「模型管理」里
-                      点这条模型的「量化」，选中{' '}
-                      {ALL_PRECISION_LABELS[blockedPrecisionNow] ?? blockedPrecisionNow}{' '}
-                      压一份出来，之后这里就能选。
+                      {blockedPrecisionNow === 'mxfp8'
+                        ? `${mxfp8DisabledReason}${picked ? `（${picked.key}）` : ''}`
+                        : <>{ALL_PRECISION_LABELS[blockedPrecisionNow] ?? blockedPrecisionNow}
+                          {picked ? `（${picked.key}）` : ''} 这档还没有权重文件：在「模型管理」里
+                          点这条模型的「量化」，选中{' '}
+                          {ALL_PRECISION_LABELS[blockedPrecisionNow] ?? blockedPrecisionNow}{' '}
+                          压一份出来，之后这里就能选。</>}
                     </span>
-                    <button
+                    {blockedPrecisionNow !== 'mxfp8' && <button
                       type="button"
                       className="lx-btn-ghost inline-flex items-center gap-1 px-2 py-0.5 text-[11px]"
                       onClick={onOpenModels}
                     >
                       <Layers size={11} />
                       去模型管理量化
-                    </button>
+                    </button>}
                   </div>
                 )}
 

@@ -4687,17 +4687,20 @@ def run_client(args, ops: OpsConfig, table: dict,
             return
         from .inference.part_artifacts import completed_part
         from .verification.local import LocalFiles
-        from .center_runtime.snapshot import exists as has_snapshot, state as snapshot_state
+        from .center_runtime.snapshot import (accepted_ids as center_accepted_ids,
+                                              exists as has_snapshot, state as snapshot_state)
 
         package_names = {Path(path).name for path in group}
         if caption_output_files is None:
             caption_output_files = LocalFiles(out_dir)
         isolated = has_snapshot(out_dir)
+        snapshot = snapshot_state(out_dir) if isolated else {}
+        protected_ids = center_accepted_ids(snapshot, "nl") if isolated else set()
         paths = sorted({path for package in package_names
                         for path in caption_output_files.paths(package, isolated=isolated)})
         index = completed_part(
             out_dir, "nl", paths=paths,
-            resolutions=snapshot_state(out_dir).get("resolutions", []))
+            resolutions=snapshot.get("resolutions", []))
         task_by_id = {task.image_id: task for task in tasks
                       if task.image_id in selected_ids}
         try:
@@ -4717,7 +4720,8 @@ def run_client(args, ops: OpsConfig, table: dict,
                 if token_count is None:
                     continue
                 _update_caption_totals(stats, token_count)
-                if token_count < _SHARD_CAPTION_MIN_TOKENS:
+                if (token_count < _SHARD_CAPTION_MIN_TOKENS
+                        and image_id not in protected_ids):
                     observed_task = task_by_id.get(image_id)
                     if observed_task is None:
                         observed_task = TaskRow(
@@ -4757,7 +4761,7 @@ def run_client(args, ops: OpsConfig, table: dict,
                 return
         _log(f"[client] {label} NL 平均 {average:.1f} token，低于 "
              f"{_SHARD_CAPTION_MIN_TOKENS} 的描述 {short_count}/{sample_count} "
-             f"（{ratio:.1%}），其中 {len(short)} 张尚未尝试追加，开始逐张细化")
+             f"（{ratio:.1%}），其中本地可细化 {len(short)} 张，开始逐张细化")
         stats.refining = True
         stats.refine_done = 0
         stats.refine_total = len(short)

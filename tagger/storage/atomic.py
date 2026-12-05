@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 from pathlib import Path
 
 
@@ -14,6 +15,22 @@ def sync_directory(path: Path) -> None:
             os.fsync(fd)
         finally:
             os.close(fd)
+
+
+_REPLACE_RETRY_DELAYS = (0.025, 0.05, 0.1, 0.2, 0.25, 0.25)
+
+
+def _replace_with_retry(source: Path, destination: Path) -> None:
+    """短暂 Windows 共享冲突有界重试；保留原子替换和其他错误。"""
+    for attempt in range(len(_REPLACE_RETRY_DELAYS) + 1):
+        try:
+            os.replace(source, destination)
+            return
+        except OSError as exc:
+            if (os.name != "nt" or getattr(exc, "winerror", None) not in (5, 32, 33)
+                    or attempt == len(_REPLACE_RETRY_DELAYS)):
+                raise
+            time.sleep(_REPLACE_RETRY_DELAYS[attempt])
 
 
 def write_bytes(path: Path, data: bytes) -> None:
@@ -27,7 +44,7 @@ def write_bytes(path: Path, data: bytes) -> None:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        _replace_with_retry(tmp, path)
         sync_directory(path.parent)
     finally:
         if tmp is not None:

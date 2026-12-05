@@ -72,7 +72,7 @@ def router(center):
         if not isinstance(items,list) or not items:
             raise HTTPException(400,"请选择分包")
         data=request(center,"reserve",{"items":items})
-        center._board_cache=None
+        center._board_cache.clear()
         return data
     @routes.post("/queue")
     def queue(body:dict):

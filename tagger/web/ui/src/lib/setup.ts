@@ -1,11 +1,12 @@
 import { api, type CenterConfig, type CenterOptions, type ModelCatalog, type SetupState } from './api'
 import { httpUrlError, localServiceUrlError } from './guidance'
-import { TORII_MODEL, enginePrecisions } from './nlEngines'
+import { TORII_MODEL, enginePrecisions, supportsMxfp8Device } from './nlEngines'
 
 export const SETUP_STEPS = ['下载与授权', '后端与输出', '模型与权重准备', '使用方式'] as const
 export const PRECISION_LABELS: Record<string, string> = {
   f16: 'F16', q4: 'Q4_K_M', q5: 'Q5_K_M', q6: 'Q6_K', q8: 'Q8_0',
   bf16: 'BF16', fp16: 'FP16', fp8: 'FP8', int8: 'INT8', w4a16: 'W4A16',
+  mxfp8: 'MXFP8（SM120）',
 }
 export type SetupDraft = {
   mode: 'tag' | 'nl' | 'both'
@@ -73,6 +74,10 @@ export async function loadSetup(): Promise<SetupData> {
   const validEngine = engine === 'vllm' || engine === 'native' || engine === 'existing' ? engine : 'llamacpp'
   const mode = useCenter ? c.mode : text(f.mode, 'both')
   const precision = useCenter ? c.nl_precision : text(f.vllmPrecision, validEngine === 'vllm' ? 'bf16' : 'f16')
+  const modelKey = useCenter ? c.nl_model : text(f.vllmModelKey, '')
+  const mxfp8Ready = options.nl_models.some((model) => model.key === modelKey && model.mxfp8_ready)
+  const mxfp8Available = mxfp8Ready
+    && supportsMxfp8Device(useCenter ? c.nl_device : text(f.vllmDevice, 'auto'), options.devices)
   const backend = useCenter ? c.tag_backend : text(f.backend, catalog.tag[0]?.backend ?? 'wd-eva02')
   const service = { url: useCenter ? c.tag_url : text(f.vlmUrl, 'http://127.0.0.1:8000'),
     servedName: useCenter ? c.served_name : text(f.vlmModel, 'tagger') }
@@ -85,7 +90,8 @@ export async function loadSetup(): Promise<SetupData> {
       model: state.completed ? useCenter ? c.nl_model : text(f.vllmModelKey, '')
         : catalog.vlm.find((m) => m.key === 'qwen3vl-8b-abliterated')?.key ?? catalog.vlm[0]?.key ?? '',
       precision: enginePrecisions(validEngine).includes(precision)
-        && state.completed ? precision : validEngine === 'vllm' ? 'bf16' : 'q6',
+        && state.completed && (precision !== 'mxfp8' || mxfp8Available)
+        ? precision : validEngine === 'vllm' ? 'bf16' : 'q6',
       tagPrecision: state.completed ? useCenter ? c.tag_precision : text(f.precision, 'bf16') : 'bf16',
       tagDevice: state.completed ? useCenter ? c.tag_device : text(f.device, 'auto') : 'auto',
       nlDevice: state.completed ? useCenter ? c.nl_device : text(f.vllmDevice, 'auto') : 'auto',

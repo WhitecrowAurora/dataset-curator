@@ -97,6 +97,7 @@ class GpuWorker:
     index: int                          # 物理卡号（nvidia-smi 的 index）
     name: str
     vram_gb: float
+    compute_cap: tuple[int, int] | None
     port: int
     # stopped | starting | ready | failed
     status: str = "stopped"
@@ -332,6 +333,7 @@ class MultiGpuService:
                 gpu = known[idx]
                 self.workers.append(GpuWorker(
                     index=idx, name=gpu.name, vram_gb=gpu.vram_gb,
+                    compute_cap=gpu.compute_cap,
                     port=ports[i],
                     log_path=str(Path("run") / f"multi-{idx}-{ports[i]}.log"),
                 ))
@@ -398,7 +400,7 @@ class MultiGpuService:
                 w.started = time.time()
                 w.error = ""
             gpu = GPUInfo(index=w.index, name=w.name, vram_gb=w.vram_gb,
-                          compute_cap=None)
+                          compute_cap=w.compute_cap)
             try:
                 profile = resolve_profile(
                     table, gpu,

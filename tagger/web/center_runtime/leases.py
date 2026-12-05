@@ -72,6 +72,6 @@ class LeaseControl:
                 self.value.update(error=error, message='释放未获中心确认，请重试；本地产物保留')
             center._push('[center] 释放未获中心确认：' + error)
         finally:
-            center._board_cache = None
+            center._board_cache.clear()
             with self.lock:
                 self.value['running'] = False

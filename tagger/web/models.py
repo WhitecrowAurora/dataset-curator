@@ -40,7 +40,7 @@ _PRECISIONS = {"int4", "int8", "bf16", "fp16", "fp32", "auto", "awq", "gptq",
                # fp8 / w4a16 是 vLLM 的正常档位（见 config.QUANT_PRECISIONS）。
                # 这里漏了它们，页面上选完保存会被**静默归一成 int4**——界面
                # 显示 int4、实际加载的却是别的，口径就再也对不上了。
-               "fp8", "w4a16"}
+                "fp8", "mxfp8", "w4a16"}
 
 
 def _config_paths():
@@ -196,6 +196,89 @@ def _has_raw_weights(dest: Path) -> bool:
     return (dest / "config.json").is_file() and any(dest.glob("*.safetensors"))
 
 
+def _has_mxfp8_weights(dest: Path | None) -> bool:
+    if dest is None or not _has_raw_weights(dest):
+        return False
+    try:
+        config = json.loads((dest / "config.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(config, dict):
+        return False
+    quant = config.get("quantization_config") or {}
+    if not isinstance(quant, dict):
+        return False
+    block_size = quant.get("weight_block_size")
+    if (quant.get("quant_method") != "mxfp8"
+            or not isinstance(block_size, (list, tuple)) or tuple(block_size) != (1, 32)):
+        return False
+
+    index_path = dest / "model.safetensors.index.json"
+    weight_map = None
+    if index_path.is_file():
+        try:
+            index = json.loads(index_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return False
+        weight_map = index.get("weight_map") if isinstance(index, dict) else None
+        if (not isinstance(weight_map, dict) or not weight_map
+                or any(not isinstance(key, str) or not isinstance(value, str)
+                       for key, value in weight_map.items())):
+            return False
+        shards = sorted(set(weight_map.values()))
+    else:
+        shards = [path.name for path in sorted(dest.glob("*.safetensors"))]
+    if not shards:
+        return False
+
+    try:
+        from safetensors import safe_open
+    except ImportError:
+        return False
+
+    root = dest.resolve()
+    tensors: dict[str, tuple[str, tuple[int, ...]]] = {}
+    for shard in shards:
+        relative = Path(shard)
+        if relative.is_absolute() or ".." in relative.parts:
+            return False
+        path = (root / relative).resolve()
+        if not path.is_relative_to(root):
+            return False
+        try:
+            with safe_open(path, framework="np", device="cpu") as reader:
+                shard_keys = reader.keys()
+                for name in shard_keys:
+                    if name in tensors or (weight_map is not None and weight_map.get(name) != shard):
+                        return False
+                    tensor = reader.get_slice(name)
+                    tensors[name] = (tensor.get_dtype(), tuple(tensor.get_shape()))
+        except Exception:  # noqa: BLE001 - malformed or truncated checkpoint is not ready
+            return False
+    if weight_map is not None and set(weight_map) != set(tensors):
+        return False
+
+    matrix_count = 0
+    for name, (dtype, shape) in tensors.items():
+        if name.endswith(".weight_scale_inv"):
+            weight = tensors.get(name.removesuffix("_scale_inv"))
+            if dtype != "U8" or weight is None or weight[0] != "F8_E4M3":
+                return False
+        if dtype != "F8_E4M3":
+            continue
+        if (not name.endswith(".weight") or name.startswith(("visual.", "model.visual."))
+                or name.endswith("embed_tokens.weight")):
+            return False
+        if len(shape) != 2 or shape[0] <= 0 or shape[1] <= 0 or shape[0] % 16 or shape[1] % 128:
+            return False
+        scale = tensors.get(name.removesuffix("weight") + "weight_scale_inv")
+        if (scale is None or scale[0] != "U8"
+                or scale[1] != (shape[0], shape[1] // 32)):
+            return False
+        matrix_count += 1
+    return matrix_count > 0
+
+
 def weight_summary(spec: dict[str, Any], dest: Path | None) -> dict[str, Any]:
     """新建任务页判"这套权重能不能用"需要的那几项，一次算齐。
 
@@ -222,6 +305,7 @@ def weight_summary(spec: dict[str, Any], dest: Path | None) -> dict[str, Any]:
         # 文件在但明显不完整（半截）的档：页面要说"重压一次"，不能装作没有
         "gguf_broken": broken,
         "raw_ready": _has_raw_weights(dest) if dest is not None else False,
+        "mxfp8_ready": _has_mxfp8_weights(dest),
         "quantized": quantized,
     }
 
@@ -279,6 +363,7 @@ def _local_state(kind: str, key: str, dirs: dict[str, str],
         # 有没有**原始权重**（safetensors）。只有 NL 有这个区别：tag 的目录里
         # 就是权重本身，没有"原始/量化产物"之分，所以不给这个字段。
         **({"raw_ready": (dest / 'config.json').is_file() and raw_present} if kind == "vlm" else {}),
+        **({"mxfp8_ready": _has_mxfp8_weights(dest)} if kind == "vlm" else {}),
         "ready": exists and not missing,
     }
 

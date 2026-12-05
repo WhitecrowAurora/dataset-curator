@@ -15,6 +15,10 @@ def project(x, *matrices, optimized=False):
 
         return linear_group(x, matrices)
     if optimized and x.is_cuda:
+        from .mxfp8 import MXFP8Matrix
+        if all(isinstance(matrix, MXFP8Matrix) and matrix.optimized for matrix in matrices):
+            from ..kernels.mxfp8 import linear_group
+            return linear_group(x, matrices)
         from .native import can_group
 
         if can_group(x, matrices):

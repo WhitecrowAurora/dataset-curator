@@ -389,6 +389,8 @@ export type Defaults = {
    * 前端不自己拼这张表：页面不该知道这台机器有几张卡。
    */
   devices?: string[]
+  /** Engine-native devices whose compute capability is exactly SM120. */
+  mxfp8_devices?: string[]
   /** 多卡分工：batch = 批内切分（默认），pack = 每卡一个包 */
   tag_mode?: string
   precision: string
@@ -453,6 +455,8 @@ export type VllmModelOption = {
   gguf_broken?: string[]
   /** 有没有 transformers 原始权重（没有就压不出新档） */
   raw_ready?: boolean
+  /** 配置声明 MXFP8 1x32，且 safetensors 中至少一组权重与 scale 的头部匹配 */
+  mxfp8_ready?: boolean
   /** 有没有 vLLM 的预量化权重（W4A16 要有它才能用） */
   quantized?: boolean
 }
@@ -555,6 +559,8 @@ export type VllmState = {
     tier: string | null
     /** 精度档（bf16 / fp8 / int4 / w4a16）；null = 按分档表 */
     precision: string | null
+    /** 启动时选定的设备，例如 auto、cuda:0 或 cpu */
+    device?: string
     /** 接口路由名（--served-model-name） */
     served_name: string | null
     /** 服务端并发上限。只对 vLLM 生效；llama.cpp 用下面的 slots */
@@ -1783,7 +1789,7 @@ export type CenterOptions = {
   engines: string[]
   engine_status?: Record<string, { available: boolean; reason: string; installable?: boolean }>
   tag_models: { backend: string; ready: boolean; repo: string }[]
-  nl_models: { key: string; title?: string; configured_path?: string; ready: boolean; raw_ready: boolean; gguf_ready?: string[] | boolean; gguf_quants?: Record<string, string> }[]
+  nl_models: { key: string; title?: string; configured_path?: string; ready: boolean; raw_ready: boolean; mxfp8_ready?: boolean; gguf_ready?: string[] | boolean; gguf_quants?: Record<string, string> }[]
 }
 
 export type CenterConfig = CenterExecution & {
@@ -1913,7 +1919,8 @@ export type CenterState = {
 }
 
 export type CenterHistory = {
-  running: boolean; status: string; message: string; blocked_reason?: string
+  running: boolean; background_running?: boolean; background_status?: string; background_message?: string
+  status: string; message: string; blocked_reason?: string
   items: { id: string; repo: string; package: string; source: string; out_dir: string;
     files: string[]; status: string; local_status: string; remote_status?: string; automatic?: boolean; report?: { expected?: number; error?: string; registered_parts?: string[];
       artist_reinject?: ArtistConflictReport & { origin?: 'center'; changed_tag: number; changed_nl: number };

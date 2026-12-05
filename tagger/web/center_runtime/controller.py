@@ -241,6 +241,7 @@ class Controller:
                 session.closed = True
                 with session.lock:
                     session._persist()
+        self.center.history.cancel_background()
         self.stop_work()
         if session:
             session.status = "released"
@@ -469,6 +470,8 @@ class Controller:
                     session.record(command, "applied")
             if auto_review and not commands:
                 try_automatic(self.center, session, delivery)
+            from .artist_backlog import schedule as schedule_artist_backlog
+            schedule_artist_backlog(self.center, session)
         except Exception as exc:
             if session and not session.closed:
                 session.failed(exc)

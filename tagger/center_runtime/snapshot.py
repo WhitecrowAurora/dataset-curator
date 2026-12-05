@@ -19,6 +19,14 @@ def state(output):
             'resolutions': read_json(output / '.center-resolutions.json') or []}
 
 
+def accepted_ids(snapshot, part):
+    """Return center-accepted IDs that have no explicit redo decision."""
+    done = set(map(str, (snapshot.get('done') or {}).get(part, [])))
+    redone = {str(row.get('image_id')) for row in snapshot.get('resolutions', [])
+              if row.get('part') == part and row.get('state') == 'redone'}
+    return done - redone
+
+
 def superseded(path):
     path = Path(path)
     return (path.name.startswith('artifacts-')

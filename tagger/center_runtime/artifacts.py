@@ -54,6 +54,57 @@ def request(cfg, lease, action, body=None, timeout=120):
         headers={'Content-Type': 'application/json'}), '请求逐图产物')
 
 
+def _payload_object(raw):
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _caption(raw):
+    payload = _payload_object(raw)
+    if payload is None:
+        return None, None
+    caption = payload.get('caption')
+    key = 'caption' if isinstance(caption, str) and caption else 'nl'
+    if key == 'nl' and not isinstance(payload.get('nl'), str) and isinstance(caption, str):
+        key = 'caption'
+    value = payload.get(key)
+    return (value, (payload, key)) if isinstance(value, str) else (None, None)
+
+
+def _restore_accepted_caption_extensions(rows, snapshot):
+    """Use center text when a local row only appends to an accepted caption."""
+    from .snapshot import accepted_ids
+
+    accepted = accepted_ids(snapshot, 'nl')
+    center_rows = {str(row.get('image_id')): row.get('nl')
+                   for row in snapshot.get('rows', [])
+                   if str(row.get('image_id')) in accepted and row.get('nl')}
+    restored = set()
+    for row in rows:
+        image_id = str(row.get('image_id') or '')
+        center_raw = center_rows.get(image_id)
+        if center_raw is None:
+            continue
+        center_text, _ = _caption(center_raw)
+        local_text, local_data = _caption(row.get('nl'))
+        if not center_text or not local_text or not local_data:
+            continue
+        prefix = center_text.strip()
+        if (not prefix or local_text == center_text
+                or not local_text.startswith(prefix + '\n')):
+            continue
+        payload, key = local_data
+        payload = dict(payload)
+        payload[key] = center_text
+        row['nl'] = payload
+        restored.add(image_id)
+    return len(restored)
+
+
 def resume(cfg, lease, output, source):
     if not lease.get("resume_supported"):
         return
@@ -117,7 +168,9 @@ def inspect(lease, output, source=None):
     rows.extend(failure_rows(output / 'failures.jsonl', lease['package'], expected))
     # 管理员决议优先于该设备旧产物；重做只接受决议之后新生成的记录。
     from .snapshot import state
-    resolutions = state(output).get('resolutions', [])
+    snapshot = state(output)
+    restored_extensions = _restore_accepted_caption_extensions(rows, snapshot)
+    resolutions = snapshot.get('resolutions', [])
     decisions = {(r['image_id'], r['part']): r for r in resolutions}
     for index, row in enumerate(rows):
         row = expand_exclusion(row)
@@ -129,6 +182,8 @@ def inspect(lease, output, source=None):
                 row['outcomes'] = {k: v for k, v in (row.get('outcomes') or {}).items() if k != part}
         rows[index] = row
     normalized, report = reconcile(expected, rows)
+    if restored_extensions:
+        report['center_accepted_nl_restored'] = restored_extensions
     return source, digest.hexdigest(), expected, rows, normalized, report
 
 

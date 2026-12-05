@@ -16,6 +16,8 @@ def automatic(cfg, current):
     if not current or cfg.get('artist_conflict_policy') != 'force' or not cfg.get('auto_upload'):
         return False
     report = current['report']
+    if (report.get('artist_review_queue') or {}).get('status') == 'pending':
+        return False
     if report.get('auto_force_failed') and not (
             cfg.get('ignore_artist_conflicts_and_continue') and pending(current)):
         return False
@@ -47,14 +49,16 @@ def notice(center):
     runtime = center.runtime
     if pending(current):
         review = current['report']['artist_reinject']
+        server_queued = (current['report'].get('artist_review_queue') or {}).get('status') == 'pending'
         handling = (runtime.active and automatic(cfg, current) and runtime.session
                     and runtime.session.status in ('online', 'connecting', 'retrying')
                     and can_auto(runtime.session))
         return {'lease_id': current['lease_id'], 'package': current['package'], 'review': review,
-                'available': not (handling or runtime.working or runtime.pending or runtime.probing
+                'available': not (server_queued or handling or runtime.working or runtime.pending or runtime.probing
                                   or getattr(center, 'leases', None) and center.leases.running
                                   or getattr(center, 'offline', None) and center.offline.running),
-                'message': current.get('error') or center.history.message}
+                'message': ('已上传到服务器画师待处理队列，请在调度面板或 MCP 中处理'
+                            if server_queued else current.get('error') or center.history.message)}
 
     from ...storage.atomic import read_json
     saved = read_json(center.dir / 'artist-conflict-notice.json') or {}
@@ -92,6 +96,9 @@ def start(center, policy, lease_id, command=None, session=None, *, auto=False):
     with runtime.lock:
         if runtime.working or runtime.pending or runtime.probing or center.leases.running or center.offline.running:
             raise ValueError('请等待当前执行或调整结束')
+        backlog = getattr(center, '_artist_backlog', None)
+        if backlog and backlog.processing(lease_id):
+            raise ValueError('该分片正在后台扫描处理，请稍后刷新结果')
         current = snapshot(center.config()['out_dir'])
         if (not current or current['lease_id'] != lease_id
                 or not (pending(current) or auto and automatic(center.config(), current))):
@@ -104,8 +111,21 @@ def start(center, policy, lease_id, command=None, session=None, *, auto=False):
     return {'accepted': True}
 
 
-def execute(center, policy, current, command, session, auto=False):
-    history, runtime = center.history, center.runtime
+class _BackgroundHistory:
+    """把补报过程写入常规日志，不覆盖前台任务的历史状态。"""
+    def __init__(self, center):
+        self.cancel = threading.Event()
+        self.running = False
+        self.center = center
+
+    def phase(self, status, message=''):
+        if message and status in ('checking', 'completed', 'failed'):
+            self.center._push('[center]后台画师回传：' + message)
+
+
+def execute(center, policy, current, command, session, auto=False, *, background=False):
+    history = _BackgroundHistory(center) if background else center.history
+    runtime = center.runtime
     output = lease = None
     registered = False
     incomplete = False
@@ -141,6 +161,12 @@ def execute(center, policy, current, command, session, auto=False):
         if not registration:
             source, _, expected, _, _, _ = inspect(lease, output)
         if not registration and policy == 'force' and current['status'] != 'incomplete':
+            if background:
+                lease_parts = lease.get('assigned_parts') or []
+                if not lease_parts:
+                    raise ValueError('当前租约缺少分配分项，跳过历史画师回传')
+                if lease_parts != current.get('assigned_parts'):
+                    raise ValueError('历史回传租约的分配分项已变化，保留原产物等待核对')
             from ...center_runtime.artist import prepare
             from ...verification.local import paths
             from .history_artist import rewrite, ReviewRequired
@@ -172,7 +198,18 @@ def execute(center, policy, current, command, session, auto=False):
             except Exception as exc:
                 error_report = getattr(exc, 'report', None)
                 center_review = error_report.get('artist_reinject') if isinstance(error_report, dict) else None
-                if (not auto or policy != 'force'
+                if ('服务器已将该分片放入画师人工待处理队列' in str(exc)
+                        and not (isinstance(error_report, dict) and error_report.get('artist_review_queue'))):
+                    error_report = dict(error_report or {}, artist_review_queue={
+                        'status': 'pending', 'lease_id': lease['lease_id']})
+                    try:
+                        exc.report = error_report
+                    except (AttributeError, TypeError):
+                        pass
+                    if not isinstance(center_review, dict):
+                        center_review = {'review_count': 0}
+                if ((isinstance(error_report, dict) and error_report.get('artist_review_queue'))
+                        or not auto or policy != 'force'
                         or not cfg.get('ignore_artist_conflicts_and_continue')
                         or not isinstance(center_review, dict) or not center_review.get('review_count')):
                     raise
@@ -226,7 +263,7 @@ def execute(center, policy, current, command, session, auto=False):
             ids = '、'.join(review.get('image_ids') or ignored_review.get('image_ids') or [])
             history.phase('completed', '发现画师冲突，已保留原文并继续派工，请手动核对'
                           + (f'：{ids}' if ids else ''))
-            if (auto and session and runtime.active and runtime.session is session
+            if (not background and auto and session and runtime.active and runtime.session is session
                     and can_auto(session)):
                 session.request_start()
                 resume_requested = True
@@ -240,20 +277,33 @@ def execute(center, policy, current, command, session, auto=False):
             if auto:
                 from ...blob_client import BlobClientError
                 from ...fox_worker import NetError, ApiError
-                attempts = retained.get('auto_attempts', 0) + 1
                 transient = (isinstance(exc, (ConnectionError, TimeoutError, NetError))
                              or isinstance(exc, BlobClientError) and not exc.permanent
                              or isinstance(exc, ApiError) and (exc.code in (408, 425, 429) or exc.code >= 500))
-                retained.update(auto_force_failed=not transient or attempts >= 3 or history.cancel.is_set(),
-                                auto_attempts=attempts, auto_retry_at=time.time() + 5 * attempts)
-            update_current(center.config()['out_dir'], current['lease_id'], error=message, report=retained)
+                if background:
+                    attempts = (retained.get('backlog_attempts', 0)
+                                if type(retained.get('backlog_attempts', 0)) is int else 0) + 1
+                    delay = min(300, 5 * (2 ** min(attempts - 1, 6)))
+                    retained.update(backlog_exhausted=not transient,
+                                    backlog_attempts=attempts,
+                                    backlog_retry_at=time.time() + delay)
+                else:
+                    attempts = retained.get('auto_attempts', 0) + 1
+                    retained.update(auto_force_failed=not transient or attempts >= 3 or history.cancel.is_set(),
+                                    auto_attempts=attempts, auto_retry_at=time.time() + 5 * attempts)
+            if background and output is not None and lease is not None:
+                save(output, lease, 'artist_review', error=message, report=retained)
+            else:
+                update_current(center.config()['out_dir'], current['lease_id'], error=message, report=retained)
         history.phase('failed', message)
         if command and session:
             session.record(command, 'canceled' if history.cancel.is_set() else 'failed', message)
     finally:
         with runtime.lock:
-            history.running = False
-            if registered and not history.cancel.is_set() and not runtime.stopping:
+            if not background:
+                history.running = False
+            if (not background and registered and not history.cancel.is_set()
+                    and not runtime.stopping):
                 center._last_rc = 0
                 if runtime.active:
                     runtime.error = ''

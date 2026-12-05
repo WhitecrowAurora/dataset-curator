@@ -57,6 +57,12 @@ class GPUInfo:
         return bool(self.compute_cap) and self.compute_cap >= (12, 0)
 
     @property
+    def supports_mxfp8(self) -> bool:
+        """MXFP8 support in this runtime is limited to RTX 50-series SM120 cards."""
+        return (self.compute_cap == (12, 0)
+                and bool(re.search(r"\bRTX\s*50\d0\b", self.name, re.IGNORECASE)))
+
+    @property
     def supports_int4(self) -> bool:
         """int4 反量化推理从 Turing 起就有，没有下限问题。"""
         return bool(self.compute_cap) and self.compute_cap >= (7, 0)

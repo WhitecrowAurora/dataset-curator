@@ -29,8 +29,10 @@ def strip_prefix(body, names, *, force=False):
         prefix = templates.render(names, language)
         if prefix and (body == prefix or body.startswith(prefix + ', ') or body.startswith(prefix + '，')):
             return body[len(prefix):].lstrip('，, ')
-        if force and prefix and body.startswith((prefix + '\n', prefix + '\r\n')):
-            return body[len(prefix):].lstrip()
+        if force and prefix and body.startswith(prefix):
+            remainder = body[len(prefix):]
+            if remainder and remainder[0].isspace():
+                return remainder.lstrip()
     tag = templates.tag_of(names[0]) if names else ''
     return body[len(tag):].lstrip() if tag and body.startswith(tag + ' ') else body
 
@@ -49,13 +51,24 @@ def template_prefix(body):
     return None
 
 
-def force_body(text):
+def force_body(text, artists=()):
     """去掉可定界的画师前缀，正文里的署名、引文和 @ 提及保留。"""
     body = text.lstrip()
+    for language in ('en', 'zh'):
+        prefix = templates.render(artists, language)
+        if prefix and body.startswith(prefix):
+            remainder = body[len(prefix):]
+            if not remainder or remainder[0] in ',， \t\r\n':
+                body = remainder.lstrip('，, \t\r\n')
+                break
     while body:
         found = template_prefix(body)
         if found:
             body = body[found[0]:].lstrip()
+            continue
+        chinese = re.match(r'^使用\s+@.+?\s*的风格(?:[，,]\s*|\s+)', body)
+        if chinese:
+            body = body[chinese.end():].lstrip()
             continue
         # 裸 @标签必须是独立的逗号项；不能把普通英文句子截到下一个逗号。
         bare = re.match(r'^@[^\s@,，]+\s*[,，]\s*', body)
@@ -68,6 +81,16 @@ def force_body(text):
 def force_tags(tags, artist_tag):
     """TAG 中独立的 @ 项是画师绑定，正文标签的拼写和顺序保留。"""
     return [artist_tag, *(t for t in tags if t != artist_tag and not t.startswith('@'))]
+
+
+def fit_caption(text, prefix, value, tags=''):
+    settings = (value.get('training_text') or {}).get('settings')
+    from .text_encoding.settings import TextEncoding
+    from .text_encoding.tokenizer import TrainingText
+    counter = TrainingText(TextEncoding(**settings) if settings else None)
+    text = counter.fit(text, tags, required_prefix=prefix)
+    value['training_text'] = counter.metadata(text, tags)
+    return text
 
 
 def apply(raw, names, part, *, source, force=False, fit=None, review=False):
@@ -129,7 +152,7 @@ def apply(raw, names, part, *, source, force=False, fit=None, review=False):
                 body = body[found[0]:].lstrip()
                 continue
             if force:
-                clean = force_body(body)
+                clean = force_body(body, old)
                 if clean != body:
                     body = clean
                     continue

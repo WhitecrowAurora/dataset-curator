@@ -41,15 +41,17 @@ export function HistoryArtifacts({ locked }: { locked: boolean }) {
   const items = state?.items.filter(item => item.local_status === 'ready') ?? []
   const reported = items.filter(item => item.remote_status === 'reported').length
   const unreported = items.filter(item => item.remote_status === 'unreported').length
+  const uploaded = items.filter(item => item.remote_status === 'uploaded').length
+  const needsSync = unreported + uploaded
   return <SectionPanel title="本地已做结果" trailing={<button className="lx-btn-ghost" type="button" disabled={working}
     onClick={() => void act(() => api.centerHistoryDiscover())}>发现本地结果并对账</button>}>
     <p className="mb-3 text-xs text-lx-muted">自动查找本地产物和原分片。核对 TAG / NL 后上报中心，已成功的图片会在后续处理时跳过。</p>
     {(state?.blocked_reason || locked) && <p role="status" className="mb-3 text-xs text-lx-warning">{state?.blocked_reason || '请先停止当前任务，再核对或补注入历史产物。'}</p>}
-    <p className="mb-3 text-sm" aria-live="polite">已上报 {reported} 片 · 未上报 {unreported} 片 · 待核实 {items.length - reported - unreported} 片</p>
-    {unreported > 0 && <button className="lx-btn-primary mb-3" type="button" disabled={working}
-      onClick={() => void act(() => api.centerHistoryCheck())}>手动同步未上报的 {unreported} 片</button>}
+    <p className="mb-3 text-sm" aria-live="polite">已登记 {reported} 片 · 已收件待登记 {uploaded} 片 · 未上报 {unreported} 片 · 待核实 {items.length - reported - unreported - uploaded} 片</p>
+    {needsSync > 0 && <button className="lx-btn-primary mb-3" type="button" disabled={working}
+      onClick={() => void act(() => api.centerHistoryCheck())}>手动同步待登记或未上报的 {needsSync} 片</button>}
     {(error || pollError) && <p role="alert" className="text-xs text-lx-warning">{error || pollError}</p>}
-    {state?.message && <p role="status" className="mb-3 text-xs text-lx-muted">{state.message}</p>}
+    {(state?.background_message || state?.message) && <p role="status" className="mb-3 text-xs text-lx-muted">{state.background_message || state.message}</p>}
     <details className="mt-3">
     <summary className="cursor-pointer text-xs text-lx-muted">查看历史分片与补报操作（{state?.items.length ?? 0} 片）</summary>
     <button className="lx-btn-ghost mt-3" type="button" disabled={working}
@@ -73,7 +75,7 @@ export function HistoryArtifacts({ locked }: { locked: boolean }) {
           <button type="button" className="lx-btn-ghost shrink-0" disabled={working}
             onClick={() => void act(() => api.centerHistoryRemove(item.id))}>解除关联</button>
         </div>
-        <p className="mt-1 text-lx-muted">{item.remote_status === 'reported' ? '服务器已收到' : item.remote_status === 'unreported' ? '未上报' : '上报状态待核实'} · {STATUS[item.status] ?? item.status} · {item.files.length} 个文件</p>
+        <p className="mt-1 text-lx-muted">{item.remote_status === 'reported' ? '服务器已登记' : item.remote_status === 'uploaded' ? '服务器已收件，待登记' : item.remote_status === 'unreported' ? '未上报' : '上报状态待核实'} · {STATUS[item.status] ?? item.status} · {item.files.length} 个文件</p>
         <div className="mt-2 flex flex-wrap gap-2">
           <button type="button" className="lx-btn-ghost" disabled={working || item.local_status !== 'ready'}
             onClick={() => void act(() => api.centerHistoryCheck({reinject: 'missing', candidate_id: item.id}))}>仅补全缺失画师并上报</button>

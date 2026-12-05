@@ -40,7 +40,7 @@ def execute(history, command, session, cancel):
         stats = rewrite(files,expected,table,task['annotation'],force=task['reinject']=='force',cancel=cancel)
         history.center._push('[history] 画师补注入：'+json.dumps(stats,ensure_ascii=False))
         if stats['review_count']:
-            raise ReviewRequired(stats)
+            raise ReviewRequired(stats, force=task['reinject']=='force')
         local=next(r for r in history.inventory.scan() if r['id']==row['id'])
         files=local['files']
     ledgers = [str(Path(row["out_dir"]) / name) for name in ("failures.jsonl", "skipped.jsonl", "excused.jsonl")

@@ -2006,6 +2006,16 @@ def cmd_run(args) -> int:
 
 def _run_loop(cfg: dict, args, out_dir: Path,
               leases: list[dict], held: list[dict], done: dict) -> int:
+    artist_policy = ('ignore' if os.environ.get('FOXLABEL_IGNORE_ARTIST_CONFLICTS') == '1'
+                     else 'force' if os.environ.get('FOXLABEL_ARTIST_CONFLICT_POLICY') == 'force'
+                     else 'pause')
+
+    def log_server_artist_reinject(report):
+        parts = report.get('artist_server_reinject_parts') or []
+        if parts:
+            log('[画师冲突] 本地原件保留，将由服务器按中心画师总表处理：'
+                + '、'.join(part.upper() for part in parts))
+
     while leases:
         active = next((l for l in leases if l["kind"] == "active"), None)
         if active is None:
@@ -2032,7 +2042,9 @@ def _run_loop(cfg: dict, args, out_dir: Path,
                 if getattr(args, "auto_upload", False) and state.source_ready:
                     from .center_delivery import deliver, local_incomplete_detail, review_local_completion
                     local_report, missing, inspection = review_local_completion(
-                        active, actual_out, parts_to_verify(active, args))
+                        active, actual_out, parts_to_verify(active, args),
+                        defer_artist_conflicts=artist_policy == 'force')
+                    log_server_artist_reinject(local_report)
                     if missing:
                         detail = local_incomplete_detail(local_report, missing)
                         from .center_runtime.delivery_state import save
@@ -2040,7 +2052,8 @@ def _run_loop(cfg: dict, args, out_dir: Path,
                         log(f"[X] {detail}；中断收尾暂停回传，产物与租约保留")
                     else:
                         try:
-                            deliver(cfg, active, actual_out, budget=45, inspection=inspection)
+                            deliver(cfg, active, actual_out, budget=45,
+                                    artist_policy=artist_policy, inspection=inspection)
                         except Exception as exc:
                             log(f"[warn] 中断回传未完成：{exc}；本机产物保留")
                 raise
@@ -2083,7 +2096,9 @@ def _run_loop(cfg: dict, args, out_dir: Path,
                 if getattr(args, 'auto_upload', False) and state.source_ready:
                     from .center_delivery import local_incomplete_detail, review_local_completion
                     local_review_report, missing, local_inspection = review_local_completion(
-                        active, actual_out, assigned_parts)
+                        active, actual_out, assigned_parts,
+                        defer_artist_conflicts=artist_policy == 'force')
+                    log_server_artist_reinject(local_review_report)
                     if missing:
                         detail = local_incomplete_detail(local_review_report, missing)
                         from .center_runtime.delivery_state import save
@@ -2094,30 +2109,38 @@ def _run_loop(cfg: dict, args, out_dir: Path,
                     if local_review_report is None:
                         from .center_delivery import local_incomplete_detail, review_local_completion
                         local_review_report, missing, local_inspection = review_local_completion(
-                            active, actual_out, assigned_parts)
+                            active, actual_out, assigned_parts,
+                            defer_artist_conflicts=(getattr(args, 'auto_upload', False)
+                                                    and artist_policy == 'force'))
+                        log_server_artist_reinject(local_review_report)
                     else:
+                        deferred = set(local_review_report.get('artist_server_reinject_parts', []))
                         missing = [part for part in assigned_parts
-                                   if part not in local_review_report.get('complete_parts', [])]
+                                   if part not in local_review_report.get('complete_parts', [])
+                                   and part not in deferred]
                     local_report = local_review_report
                     if missing:
                         detail = local_incomplete_detail(local_review_report, missing)
                         log(f'[X] {detail}；当前租约与产物保留，重新开始可续做')
                         return EXIT_TASK
                 if getattr(args, "auto_upload", False) and (ok or active.get("resume_supported") and state.source_ready):
-                    from .center_delivery import deliver_with_retry, incomplete_detail, partially_labeled, requested_retry
+                    from .center_delivery import (deliver_with_retry, incomplete_detail,
+                                                  partially_labeled, requested_retry,
+                                                  server_deferred_conflict)
 
                     try:
-                        policy = 'ignore' if os.environ.get('FOXLABEL_IGNORE_ARTIST_CONFLICTS') == '1' else 'pause'
-                        report = deliver_with_retry(cfg, active, actual_out, state.stop, artist_policy=policy,
+                        report = deliver_with_retry(cfg, active, actual_out, state.stop, artist_policy=artist_policy,
                                                     log=log, inspection=local_inspection)
                         review = (report or {}).get('artist_reinject') or {}
                         if review.get('image_ids'):
                             log('[画师冲突] 已保留原文：' + '、'.join(review['image_ids']))
                         if report and (incomplete := incomplete_detail(report, parts_to_do(active, args))):
                             assigned = parts_to_do(active, args)
-                            continue_partial = (ok and (requested_retry(report, assigned)
-                                or (os.environ.get('FOXLABEL_ARTIST_CONFLICT_POLICY') == 'force'
-                                    and partially_labeled(report, assigned))))
+                            continue_partial = ok and (
+                                requested_retry(report, assigned)
+                                or (artist_policy == 'force'
+                                    and partially_labeled(report, assigned))
+                                or server_deferred_conflict(report, assigned))
                             ok, detail, fail_kind = False, incomplete, "incomplete"
                     except Exception as e:
                         # 不关闭 active；重启后续接并补传，预锁仍由外层归还。
@@ -2125,11 +2148,23 @@ def _run_loop(cfg: dict, args, out_dir: Path,
                         from .center_runtime.delivery_state import failed
                         rejected = failed(actual_out, active, e)
                         diagnostic = e.diagnostic() if isinstance(e, BlobClientError) else f"{type(e).__name__}: {e}"
-                        if rejected:
+                        error_report = getattr(e, 'report', {})
+                        error_report = error_report if isinstance(error_report, dict) else {}
+                        artist_queue = error_report.get('artist_review_queue')
+                        queued_artist = (isinstance(artist_queue, dict) and artist_queue.get('status') == 'pending'
+                                         or '服务器已将该分片放入画师人工待处理队列' in str(e))
+                        if queued_artist and not state.stop.is_set():
+                            report = {**(local_review_report or {}), **error_report,
+                                      'artist_review_queue': error_report.get('artist_review_queue') or {'status': 'pending'}}
+                            ok, continue_partial, fail_kind = False, True, 'incomplete'
+                            detail = '画师冲突已上传到服务器待处理队列；本机继续处理其他分片'
+                            log(f"[验收] {detail}；{diagnostic}")
+                        elif rejected:
                             log(f"[X] 中心拒绝本次回传：{diagnostic}；已停止自动重试，本地产物保留")
                             return EXIT_AUTH if e.code in (401, 403) else EXIT_LEASE if e.code == 409 else EXIT_USAGE
-                        log(f"[X] 自动回传失败：{diagnostic}；产物与当前租约保留，重新开始可补传")
-                        return EXIT_DOWNLOAD
+                        else:
+                            log(f"[X] 自动回传失败：{diagnostic}；产物与当前租约保留，重新开始可补传")
+                            return EXIT_DOWNLOAD
                 live.begin_finish()
                 res = declare_finish(cfg, active["lease_id"], ok, detail,
                                      final_progress, note,
@@ -2162,9 +2197,16 @@ def _run_loop(cfg: dict, args, out_dir: Path,
                 if continue_partial:
                     report['partial_registered'] = True
                 save(actual_out, active, 'incomplete', error=detail, report=report)
-            log(f"[X] 本次失败（已申报 fail）：{detail}")
+            deferred_conflict = bool(continue_partial and report and
+                (report.get('conflicts') or report.get('conflict_count')
+                 or (report.get('artist_review_queue') or {}).get('status') == 'pending'))
+            if deferred_conflict:
+                log(f"[验收] 冲突候选已保留在服务器，本机继续处理其他分片：{detail}")
+            else:
+                log(f"[X] 本次失败（已申报 fail）：{detail}")
             if continue_partial:
-                log('[验收] 已保存成功图片，失败图片留待补标，本机等待中心后续派工')
+                if not deferred_conflict:
+                    log('[验收] 已保存成功图片，失败图片留待补标，本机等待中心后续派工')
                 if args.once or (os.environ.get('FOXLABEL_DRAIN_FILE') and Path(os.environ['FOXLABEL_DRAIN_FILE']).exists()):
                     release_unused(cfg, res.get('leases') or [])
                     return EXIT_OK

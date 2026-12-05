@@ -410,6 +410,8 @@ class InferenceRuntime:
         else:
             item = models._entry("vlm", key)
             weights = models.weight_summary(item, Path(item["local_abs"]))
+            if cfg["nl_precision"] == "mxfp8" and not weights["mxfp8_ready"]:
+                raise ConfigError("所选模型没有 MXFP8 1×32 safetensors 权重，请选择对应的 MXFP8 checkpoint")
             if cfg["nl_precision"] == "w4a16" and weights["quantized"]:
                 return
             if cfg["nl_precision"] != "w4a16" and weights["raw_ready"]:

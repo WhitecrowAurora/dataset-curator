@@ -102,7 +102,7 @@ GGUF_PRECISIONS = ("f16", "q4", "q5", "q6", "q8")
 
 
 def normalize_quant_precision(value: str | None, *, engine: str | None = None) -> str | None:
-    """把各种写法归一成 bf16 / fp8 / w4a16。None 或空串表示"没指定"。"""
+    """归一化精度名称。None 或空串表示"没指定"。"""
     if value is None:
         return None
     key = str(value).strip().lower()
@@ -120,6 +120,10 @@ def normalize_quant_precision(value: str | None, *, engine: str | None = None) -
         return "int8"
     if key in ("fp8", "fp8_e4m3", "fp8_dynamic"):
         return "fp8"
+    if key == "mxfp8":
+        if engine is not None and engine != "native":
+            raise ConfigError("MXFP8 请使用 lulynx 专用引擎。")
+        return "mxfp8"
     if key in ("w4a16", "int4", "awq", "gptq"):
         return "w4a16"
     # GGUF 的量化档（llama.cpp 专用）：q4/q5/q6/q8 原样保留。它与上面三档
@@ -128,7 +132,7 @@ def normalize_quant_precision(value: str | None, *, engine: str | None = None) -
     if key in GGUF_PRECISIONS:
         return key
     raise ConfigError(
-        f"未知精度档位: {value!r}。可选：bf16 / fp8 / w4a16，"
+        f"未知精度档位: {value!r}。可选：bf16 / fp8 / mxfp8 / w4a16，"
         f"或 GGUF 档 {' / '.join(GGUF_PRECISIONS)}；专用引擎另支持 fp16 / int8。")
 
 
@@ -282,6 +286,11 @@ def _check_precision_supported(precision: str, gpu: GPUInfo,
         if not gpu.supports_fp4:
             raise ConfigError(
                 f"{gpu.name} (CC {gpu.cc_str}) 不支持 FP4。NVFP4 需要 Blackwell (CC >= 12.0)。"
+            )
+    elif p == "mxfp8":
+        if not gpu.supports_mxfp8:
+            raise ConfigError(
+                f"{gpu.name} (CC {gpu.cc_str}) 不支持 MXFP8。此格式需要 SM120（RTX 50 系）。"
             )
     elif p in ("int4", "awq", "gptq", "w4a16"):
         if not gpu.supports_int4:
@@ -935,6 +944,8 @@ def resolve_profile(
     # 把已有的 int4 口径改成新名字。
     wanted = normalize_quant_precision(precision_override, engine=engine)
     precision = wanted or ("q6" if engine == "native" else (tier.precision or model.precision or "int4").lower())
+    if precision == "mxfp8" and engine != "native":
+        raise ConfigError("MXFP8 仅支持 lulynx 专用引擎。")
     if engine == "native":
         from .inference.qwen3vl.runtime import PRECISIONS
 
@@ -942,6 +953,8 @@ def resolve_profile(
             raise ConfigError(f"专用引擎精度请选择 {' / '.join(PRECISIONS)}")
         if precision == "bf16" and gpu.compute_cap and gpu.compute_cap < (8, 0):
             raise ConfigError("本设备不支持 BF16，请选择 FP16 或量化精度")
+        if precision == "mxfp8":
+            _check_precision_supported(precision, gpu, model_key=model.key)
     else:
         _check_precision_supported(precision, gpu, model_key=model.key)
 

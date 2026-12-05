@@ -20,6 +20,7 @@ export function ChoiceGrid<T extends string>({
   glyph,
   disabled,
   optionDisabled,
+  optionDisabledTitle,
   onBlocked,
 }: {
   options: readonly T[]
@@ -43,6 +44,7 @@ export function ChoiceGrid<T extends string>({
    * disabled，用户只会看到一个按不动的灰块，反而更困惑。
    */
   optionDisabled?: (v: T) => boolean
+  optionDisabledTitle?: (v: T) => string | undefined
   onBlocked?: (v: T) => void
 }) {
   const groupRef = useRef<HTMLDivElement>(null)
@@ -100,7 +102,7 @@ export function ChoiceGrid<T extends string>({
             role="radio"
             aria-checked={active}
             aria-disabled={blocked || undefined}
-            title={blocked ? '这一档还没有权重：先去「模型管理」把它压出来' : undefined}
+            title={blocked ? optionDisabledTitle?.(opt) ?? '这一档还没有权重：先去「模型管理」把它压出来' : undefined}
             tabIndex={active ? 0 : -1}
             disabled={disabled}
             onClick={() => (blocked ? onBlocked?.(opt) : onChange(opt))}

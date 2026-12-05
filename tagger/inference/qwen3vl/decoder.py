@@ -94,7 +94,11 @@ class Attention(nn.Module):
                 and k.shape[2] <= 4096 and self.dim <= 256):
             from .kernels.decode_attention import decode_attention
 
-            value = decode_attention(q, k, v, mask, length=getattr(cache, "decode_length", None))
+            workspace = getattr(cache, "decode_workspace", None)
+            splits = workspace.num_splits if workspace is not None else 1
+            value = decode_attention(q, k, v, mask, length=getattr(cache, "decode_length", None),
+                                     workspace=workspace, variant="3B" if splits > 1 else "3A",
+                                     num_splits=splits)
         elif seq > 1 and q.is_cuda and self.prefill_attention == "cudnn":
             from .kernels.prefill_attention import cudnn_attention
 

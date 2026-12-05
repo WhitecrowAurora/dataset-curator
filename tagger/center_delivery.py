@@ -42,7 +42,45 @@ def partially_labeled(report, assigned):
             and any(c.get('failed', 0) > 0 for c in counts))
 
 
-def review_local_completion(lease, out_dir, assigned, source=None):
+def server_deferred_conflict(report, assigned):
+    """A complete upload with only server-held variants is safe to leave for review."""
+    if not assigned or not (report.get('conflicts') or report.get('conflict_count')):
+        return False
+    if any('源清单之外' in str(message) for message in report.get('conflicts', [])):
+        return False
+    expected = report.get('expected')
+    if type(expected) is not int or expected <= 0:
+        return False
+    for part in assigned:
+        counts = report.get('parts', {}).get(part, {})
+        values = [counts.get(name) for name in ('success', 'excluded', 'failed', 'missing')]
+        if (any(type(value) is not int for value in values)
+                or counts['failed'] or counts['missing']
+                or counts['success'] + counts['excluded'] != expected):
+            return False
+    return True
+
+
+def _server_artist_conflict_parts(lease, report, missing, assigned):
+    annotation = lease.get('annotation') or {}
+    if not annotation.get('artist_table'):
+        return set()
+    expected = int(report.get('expected') or 0)
+    if expected <= 0:
+        return set()
+    parts = set()
+    for part, field in (('tag', 'artist_inject_tags'), ('nl', 'artist_inject')):
+        if part not in assigned or part not in missing or not annotation.get(field):
+            continue
+        counts = report.get('parts', {}).get(part, {})
+        if (counts.get('missing', 0) or counts.get('failed', 0)
+                or counts.get('success', 0) + counts.get('excluded', 0) != expected):
+            continue
+        parts.add(part)
+    return parts
+
+
+def review_local_completion(lease, out_dir, assigned, source=None, *, defer_artist_conflicts=False):
     """确认当前租约要交付的分项已在本机逐图完成。"""
     assigned = list(dict.fromkeys(part for part in assigned if part in ('tag', 'nl')))
     try:
@@ -56,11 +94,19 @@ def review_local_completion(lease, out_dir, assigned, source=None):
     else:
         report = {**report, "source_sha256": digest}
         missing = [part for part in assigned if part not in report.get('complete_parts', [])]
+        if defer_artist_conflicts:
+            server_parts = _server_artist_conflict_parts(lease, report, missing, assigned)
+            if server_parts:
+                report['artist_server_reinject_parts'] = sorted(server_parts)
+                missing = [part for part in missing if part not in server_parts]
         if not assigned:
             missing = ['tag', 'nl']
             report["verification_error"] = "没有可核对的租约分项"
     report["assigned_parts"] = assigned
     report["local_complete"] = not missing
+    if report.get('center_accepted_nl_restored'):
+        print(f"[history] 已将 {report['center_accepted_nl_restored']} 条中心已验收 NL 的纯追加副本"
+              "按中心原文核验；本地文件未改动", flush=True)
     return report, missing, inspection
 
 
@@ -71,11 +117,16 @@ def local_incomplete_detail(report, missing):
     details = []
     for part in missing:
         counts = report.get('parts', {}).get(part, {})
-        conflicts = sum(f': {part} ' in message for message in report.get('conflicts', []))
+        conflicts = [message for message in report.get('conflicts', [])
+                     if f': {part} 内容冲突' in message]
+        conflict_detail = f"，正文冲突 {len(conflicts)} 条"
+        if conflicts:
+            image_ids = [message.split(': ', 1)[0] for message in conflicts[:5]]
+            conflict_detail += '（示例 ID：' + '、'.join(image_ids) + '）'
         details.append(
             f"{part.upper()} 成功 {counts.get('success', 0)}，排除 {counts.get('excluded', 0)}，"
             f"失败 {counts.get('failed', 0)}，缺项 {counts.get('missing', 0)}"
-            + (f"，正文冲突 {conflicts} 条" if conflicts else "")
+            + (conflict_detail if conflicts else "")
         )
     return "本地完整性复核未通过：" + '；'.join(details)
 

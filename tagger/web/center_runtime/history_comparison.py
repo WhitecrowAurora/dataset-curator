@@ -8,10 +8,12 @@ from ...fox_worker import api
 from ...storage.atomic import read_json
 
 
-def compare(history):
-    history.comparison = {}
+def compare(history, candidate_id=''):
+    if not candidate_id:
+        history.comparison = {}
     center = history.center
-    items = [row for row in history.inventory.scan() if row['status'] == 'ready']
+    items = [row for row in history.inventory.scan() if row['status'] == 'ready'
+             and (not candidate_id or row['id'] == candidate_id)]
     if not items:
         return
     identity = json.loads(center.worker_cfg.read_text(encoding='utf-8'))
@@ -45,8 +47,11 @@ def compare(history):
                         lf.update(encoded + b'\n')
                         crlf.update(encoded + b'\r\n')
                     if {lf.hexdigest(), crlf.hexdigest()}.intersection(entry['delivery_hashes']):
-                        status = 'reported'
+                        status = 'uploaded' if status == 'unreported' else status
                 except (ValueError, OSError):
                     status = 'unknown'
             comparison[row['id']] = (row['fingerprint'], status)
-    history.comparison = comparison
+    if candidate_id:
+        history.comparison.update(comparison)
+    else:
+        history.comparison = comparison

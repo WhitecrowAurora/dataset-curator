@@ -71,8 +71,8 @@ DEFAULTS = {
 }
 
 # 看门狗策略。FATAL_RC 是"重启也救不了"的退出码：2 配置/用法、3 认证、
-# 5 租约失效、7 连续失败到上限。其余一律当偶发处理。
-FATAL_RC = {2, 3, 5, 7}
+# 5 租约失效、6 本地产物完整性未通过、7 连续失败到上限。其余一律当偶发处理。
+FATAL_RC = {2, 3, 5, 6, 7}
 RESTART_BASE = 3.0        # 首次退避 3s，之后翻倍：3/6/12/24/48/60
 RESTART_MAX = 60.0
 HEALTHY_SECONDS = 600.0   # 跑满 10 分钟就算这次是健康的，退避归零
@@ -665,7 +665,7 @@ class Center:
                 if rc is None and proc.poll() is None:
                     self._proc = proc
                 # 停止期间可能完成回传，重新读取中心的租约状态。
-                self._board_cache = None
+                self._board_cache.clear()
 
     def _terminate(self, proc: subprocess.Popen) -> int | None:
         """收掉 worker **和它的整棵进程树**。
